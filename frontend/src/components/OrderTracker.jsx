@@ -1,7 +1,8 @@
 import React from 'react';
-import { PackageCheck, Clock, XCircle, FastForward } from 'lucide-react';
+import { PackageCheck, Clock, XCircle, FastForward, CheckCircle2 } from 'lucide-react';
 
 const STAGES = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED'];
+const STAGE_LABELS = ['Placed', 'Accepted', 'Preparing', 'On way', 'Delivered'];
 
 export default function OrderTracker({ orders, onCancel, onAdvance }) {
   if (!orders || orders.length === 0) {
@@ -56,29 +57,38 @@ export default function OrderTracker({ orders, onCancel, onAdvance }) {
 
             {!isCancelled && (
               <div className="mb-3">
-                <div className="flex items-center gap-1">
+                <div className="grid grid-cols-5 gap-1">
                   {STAGES.map((stage, i) => (
-                    <div
-                      key={stage}
-                      title={stage}
-                      className={`h-1.5 flex-1 rounded-full transition-all ${
-                        i <= idx ? 'bg-orange-500' : 'bg-stone-200'
-                      }`}
-                    />
+                    <div key={stage} className="text-center">
+                      <div
+                        title={stage}
+                        className={`h-1.5 rounded-full transition-all ${
+                          i <= idx ? 'bg-orange-500' : 'bg-stone-200'
+                        }`}
+                      />
+                      <div className={`text-[9px] mt-1 ${i <= idx ? 'text-orange-700 font-semibold' : 'text-stone-400'}`}>
+                        {STAGE_LABELS[i]}
+                      </div>
+                    </div>
                   ))}
-                </div>
-                <div className="flex justify-between text-[10px] text-stone-500 mt-1">
-                  <span>Placed</span>
-                  <span>Preparing</span>
-                  <span>Delivered</span>
                 </div>
               </div>
             )}
 
             <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1 text-stone-500">
-                <Clock className="w-3.5 h-3.5" /> ETA ~{order.eta_minutes}m
-              </span>
+              {isDelivered ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Delivered
+                </span>
+              ) : isCancelled ? (
+                <span className="inline-flex items-center gap-1 text-red-600 font-medium">
+                  <XCircle className="w-3.5 h-3.5" /> Cancelled
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-stone-500">
+                  <Clock className="w-3.5 h-3.5" /> ETA ~{order.eta_minutes}m
+                </span>
+              )}
               <div className="flex gap-1.5">
                 {!isCancelled && !isDelivered && (
                   <button

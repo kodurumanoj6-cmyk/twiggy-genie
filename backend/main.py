@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -379,6 +379,20 @@ def update_profile(
     out = _serialize_user(user)
     out["city_changed"] = city_changed
     out["cart_cleared"] = cart_cleared
+    if city_changed or safety_changed:
+        # Return deduplicated Top 5 safe dishes & prices for the updated city/profile
+        raw_top = commerce.search_dishes_across_city(db, user, city=user.city, limit=40)
+        deduped = []
+        seen_names: set[tuple[str, str]] = set()
+        for d in raw_top:
+            key = ((d.get("restaurant_name") or "").lower(), (d.get("name") or "").lower())
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            deduped.append(d)
+            if len(deduped) >= 5:
+                break
+        out["top_dishes"] = deduped
     return out
 
 
@@ -452,11 +466,12 @@ def api_search_dishes(
     min_spice: int | None = None,
     max_spice: int | None = None,
     max_eta_minutes: int | None = None,
+    unique: bool = False,
     limit: int = Query(default=15, ge=1, le=50),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    dishes = commerce.search_dishes_across_city(
+    raw_dishes = commerce.search_dishes_across_city(
         db,
         user,
         city=city,
@@ -466,8 +481,21 @@ def api_search_dishes(
         min_spice=min_spice,
         max_spice=max_spice,
         max_eta_minutes=max_eta_minutes,
-        limit=limit,
+        limit=max(limit * 4, 40) if unique else limit,
     )
+    if unique:
+        dishes = []
+        seen: set[tuple[str, str]] = set()
+        for d in raw_dishes:
+            key = ((d.get("restaurant_name") or "").lower(), (d.get("name") or "").lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            dishes.append(d)
+            if len(dishes) >= limit:
+                break
+    else:
+        dishes = raw_dishes[:limit]
     return {"dishes": dishes, "count": len(dishes)}
 
 
@@ -750,6 +778,87 @@ def api_add_group_item(
         dish_id=payload.dish_id,
         quantity=payload.quantity,
         user=user,
+    )
+
+
+@app.delete("/api/group-orders/{share_code}/items/{item_id}")
+def api_remove_group_item(
+    share_code: str,
+    item_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return commerce.remove_group_order_item(db, share_code=share_code, item_id=item_id)
+
+
+@app.get("/api/voice/status")
+def api_voice_status() -> dict[str, Any]:
+    from backend.config import GEMINI_API_KEY, OPENAI_API_KEY
+    enabled = bool(GEMINI_API_KEY or OPENAI_API_KEY)
+    provider = "gemini" if GEMINI_API_KEY else ("openai" if OPENAI_API_KEY else None)
+    return {"server_transcription_enabled": enabled, "provider": provider}
+
+
+@app.post("/api/voice/transcribe")
+async def api_voice_transcribe(
+    audio: UploadFile = File(...),
+    language: str = Form(default="en-IN"),
+    _user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Real audio transcription endpoint using Gemini Audio or OpenAI Whisper.
+
+    Never fakes transcription: returns HTTP 503 if no speech-capable API key is configured.
+    """
+    import base64
+    import httpx
+    from backend.config import GEMINI_API_KEY, OPENAI_API_KEY
+
+    raw_bytes = await audio.read()
+    if not raw_bytes or len(raw_bytes) < 512:
+        raise HTTPException(status_code=400, detail="Audio recording was empty or too short. Please speak clearly and try again.")
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audio clip exceeds 10 MB limit.")
+
+    mime = audio.content_type or "audio/webm"
+    if GEMINI_API_KEY:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+        body = {
+            "contents": [{
+                "parts": [
+                    {"text": f"Transcribe this food-ordering voice clip ({language}) into plain text only. No extra commentary."},
+                    {"inline_data": {"mime_type": mime, "data": b64}},
+                ]
+            }]
+        }
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(url, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            return {"text": text, "provider": "gemini"}
+
+    if OPENAI_API_KEY:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            files = {"file": (audio.filename or "audio.webm", raw_bytes, mime)}
+            data = {"model": "whisper-1", "language": language.split("-")[0]}
+            resp = await client.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                files=files,
+                data=data,
+            )
+            resp.raise_for_status()
+            return {"text": (resp.json().get("text") or "").strip(), "provider": "openai-whisper"}
+
+    raise HTTPException(
+        status_code=503,
+        detail="Server voice transcription is unavailable because GEMINI_API_KEY or OPENAI_API_KEY is not set. Use Chrome/Edge directly on http://localhost:8080 for browser speech recognition, or configure GEMINI_API_KEY in .env.",
     )
 
 

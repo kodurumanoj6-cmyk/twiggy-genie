@@ -599,3 +599,37 @@ def test_city_switch_syncs_profile_cart_and_chat(client: TestClient):
     assert s4.status_code == 200
     if s4.json()["cart"]["restaurant"]:
         assert s4.json()["cart"]["restaurant"]["city"] == "Mumbai"
+
+    # 6. PUT /api/profile returns deduplicated Top 5 dishes for the new city
+    upd2 = client.put("/api/profile", json={"city": "Hyderabad"}, headers=h)
+    assert upd2.status_code == 200
+    top5 = upd2.json().get("top_dishes") or []
+    assert 1 <= len(top5) <= 5
+    keys = {(d["restaurant_name"], d["name"]) for d in top5}
+    assert len(keys) == len(top5)  # strictly deduplicated!
+
+    # 7. Offered safe alternative + "yes add that" actually adds that exact dish
+    low_req = client.post("/api/chat/sync", json={"message": "dessert under 150", "conversation_id": conv_id}, headers=h)
+    assert low_req.status_code == 200
+    if low_req.json()["meta"].get("budget_constraint_unmet"):
+        yes_add = client.post("/api/chat/sync", json={"message": "yes add that", "conversation_id": conv_id}, headers=h)
+        assert yes_add.status_code == 200
+        assert yes_add.json()["cart"]["item_count"] == 1
+        assert yes_add.json()["preview"] is not None
+
+    # 8. Group order remove item & voice status endpoint
+    assert client.get("/api/voice/status").status_code == 200
+    grp = client.post("/api/group-orders", json={"title": "Hyd Lunch"}, headers=h).json()
+    code = grp["share_code"]
+    # Host in Hyderabad must NOT accidentally add Bengaluru dish D0001
+    cross = client.post(f"/api/group-orders/{code}/items", json={"participant_name": "Host", "dish_id": "D0001", "quantity": 1}, headers=h)
+    assert cross.status_code == 409
+    assert cross.json()["error"] == "CROSS_CITY_GROUP_ITEM"
+    # Adding a Hyderabad dish succeeds and can be removed cleanly
+    hyd_dish = top5[0]["id"]
+    added = client.post(f"/api/group-orders/{code}/items", json={"participant_name": "Host", "dish_id": hyd_dish, "quantity": 1}, headers=h)
+    assert added.status_code == 200
+    item_id = added.json()["items"][0]["id"]
+    removed = client.delete(f"/api/group-orders/{code}/items/{item_id}")
+    assert removed.status_code == 200
+    assert len(removed.json()["items"]) == 0

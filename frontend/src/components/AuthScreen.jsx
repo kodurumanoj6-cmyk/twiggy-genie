@@ -271,7 +271,7 @@ export default function AuthScreen({ onAuthenticated }) {
                 disabled={loading}
                 className="w-full py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-sm font-medium transition"
               >
-                Try Demo Account (Veg · No Peanuts · Bengaluru)
+                Try Demo Account (demo@twiggygenie.app)
               </button>
               <p className="text-[11px] text-stone-500 text-center mt-2">
                 demo@twiggygenie.app / TwiggyDemo123!

@@ -54,8 +54,8 @@ function ToolTrace({ trace }) {
                   {step.success ? 'OK' : 'BLOCKED'}
                 </span>
               </div>
-              <div className="text-[11px] text-stone-500 font-mono break-all">
-                args: {JSON.stringify(step.arguments)}
+              <div className="text-[11px] text-stone-500 font-mono whitespace-pre-wrap break-words">
+                args: {JSON.stringify(step.arguments, null, 2)}
               </div>
             </div>
           ))}
@@ -66,14 +66,17 @@ function ToolTrace({ trace }) {
 }
 
 function FormattedText({ text }) {
-  // Safe inline markdown rendering (bold + inline code + newlines) without dangerouslySetInnerHTML
+  // Safe inline markdown rendering (bold + italic + inline code + newlines) without dangerouslySetInnerHTML
   return (
     <div className="whitespace-pre-wrap leading-relaxed text-sm">
       {text.split('\n').map((line, li) => (
         <p key={li} className={li > 0 ? 'mt-1' : ''}>
-          {line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, pi) => {
+          {line.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g).map((part, pi) => {
             if (part.startsWith('**') && part.endsWith('**')) {
               return <strong key={pi}>{part.slice(2, -2)}</strong>;
+            }
+            if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+              return <em key={pi}>{part.slice(1, -1)}</em>;
             }
             if (part.startsWith('`') && part.endsWith('`')) {
               return (
@@ -107,8 +110,7 @@ export default function App() {
   const [preview, setPreview] = useState(null);
   const [hvChecked, setHvChecked] = useState(false);
   const [orders, setOrders] = useState([]);
-  const [suggestions, setSuggestions] = useState(null);
-  const [usuals, setUsuals] = useState([]);
+  const [topDishes, setTopDishes] = useState([]);
   const [actionError, setActionError] = useState('');
 
   // Voice input/output (Bonus)
@@ -117,7 +119,9 @@ export default function App() {
   const [voiceLang, setVoiceLang] = useState('en-IN');
   const [voiceStatus, setVoiceStatus] = useState('');
   const [voiceError, setVoiceError] = useState('');
+  const [serverVoiceEnabled, setServerVoiceEnabled] = useState(false);
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
   const voiceTranscriptRef = useRef('');
   const chatEndRef = useRef(null);
 
@@ -138,19 +142,20 @@ export default function App() {
       .finally(() => setBooting(false));
   }, []);
 
-  const refreshData = async () => {
+  const refreshData = async (cityOverride = null) => {
     if (!user) return;
+    const targetCity = cityOverride || user.city;
     try {
-      const [cartData, orderData, sugData, usualData] = await Promise.all([
+      const [cartData, orderData, topData, voiceInfo] = await Promise.all([
         apiFetch('/api/cart'),
         apiFetch('/api/orders'),
-        apiFetch('/api/suggestions/time'),
-        apiFetch('/api/profile/usuals'),
+        apiFetch(`/api/dishes/search?city=${encodeURIComponent(targetCity)}&unique=true&limit=5`),
+        apiFetch('/api/voice/status').catch(() => ({ server_transcription_enabled: false })),
       ]);
       setCart(cartData);
       setOrders(orderData.orders || []);
-      setSuggestions(sugData);
-      setUsuals(usualData.usuals || []);
+      setTopDishes(topData.dishes || []);
+      setServerVoiceEnabled(Boolean(voiceInfo?.server_transcription_enabled));
     } catch {
       // ignore transient errors
     }
@@ -158,24 +163,21 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
-    refreshData();
-    setMessages((prev) =>
-      prev.length > 0
-        ? prev
-        : [
-            {
-              id: 'welcome',
-              role: 'assistant',
-              content:
-                `Hey ${user.name}! I'm **Twiggy Genie**.\n` +
-                `Your profile guardrails are active: **${user.diet.toUpperCase()}**` +
-                (user.allergens?.length ? ` · avoiding **${user.allergens.join(', ')}**` : '') +
-                ` · **${user.city}**.\n\n` +
-                `Try: *"Order something spicy under ₹300 that arrives in 30 minutes"* or Hinglish: *"kuch spicy veg bhej under 400"*.`,
-              tool_trace: [],
-            },
-          ]
-    );
+    refreshData(user.city);
+    const welcomeText =
+      `Hey ${user.name}! I'm **Twiggy Genie**.\n` +
+      `Your profile guardrails are active: **${user.diet.toUpperCase()}**` +
+      (user.allergens?.length ? ` · avoiding **${user.allergens.join(', ')}**` : '') +
+      ` · **${user.city}**.\n\n` +
+      `Ask me anything in English or Hinglish, e.g. *"Order something spicy under ₹300 that arrives in 30 minutes"* or *"kuch spicy veg bhej under 400"*.`;
+
+    setMessages((prev) => {
+      if (prev.length === 0) {
+        return [{ id: 'welcome', role: 'assistant', content: welcomeText, tool_trace: [] }];
+      }
+      // Keep the welcome bubble synced with the latest Profile city/diet/allergens
+      return prev.map((m) => (m.id === 'welcome' ? { ...m, content: welcomeText } : m));
+    });
   }, [user?.id, user?.diet, user?.city, JSON.stringify(user?.allergens)]);
 
   // Live order status updates pushed into chat & tracker via SSE (G3)
@@ -220,24 +222,87 @@ export default function App() {
     window.speechSynthesis.speak(utter);
   };
 
+  const startServerAudioRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const mr = new MediaRecorder(stream);
+      mediaRecorderRef.current = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      mr.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        setListening(false);
+        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+        setVoiceStatus('Transcribing audio...');
+        try {
+          const fd = new FormData();
+          fd.append('audio', blob, 'order.webm');
+          fd.append('language', voiceLang);
+          const tok = getStoredToken();
+          const resp = await fetch('/api/voice/transcribe', {
+            method: 'POST',
+            headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+            body: fd,
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || 'Transcription failed.');
+          if (data.text) {
+            setInput(data.text);
+            setVoiceStatus(`Heard: "${data.text}" — press Send to order.`);
+          } else {
+            setVoiceStatus('');
+            setVoiceError('Could not recognize any words in the clip. Please try again.');
+          }
+        } catch (err) {
+          setVoiceStatus('');
+          setVoiceError(err.message);
+        }
+      };
+      mr.start();
+      setListening(true);
+      setVoiceError('');
+      setVoiceStatus(`Recording (${voiceLang})... tap mic again to stop & transcribe`);
+    } catch (err) {
+      setListening(false);
+      setVoiceStatus('');
+      setVoiceError(`Microphone error: ${err?.message || 'Unable to record audio.'}`);
+    }
+  };
+
   const toggleVoiceInput = async () => {
+    // Clean stop if currently listening or recording
+    if (listening) {
+      try { recognitionRef.current?.abort(); } catch {}
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+          mediaRecorderRef.current.stop();
+          return;
+        }
+      } catch {}
+      setListening(false);
+      setVoiceStatus('');
+      return;
+    }
+
+    setVoiceError('');
+    setActionError('');
+
+    // If server Whisper/Gemini audio transcription is configured, use reliable MediaRecorder directly
+    if (serverVoiceEnabled && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+      await startServerAudioRecording();
+      return;
+    }
+
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       setVoiceStatus('');
       setVoiceError('Voice input is not supported in this browser. Open http://localhost:8080 in Chrome or Edge to use voice.');
       return;
     }
-    if (listening) {
-      recognitionRef.current?.stop();
-      setListening(false);
-      return;
-    }
 
-    setVoiceError('');
-    setActionError('');
     setVoiceStatus('Requesting microphone access...');
-
-    // Explicitly request mic permission first so silent permission blocks surface immediately
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -286,16 +351,16 @@ export default function App() {
 
     rec.onerror = (e) => {
       setListening(false);
+      setVoiceStatus('');
       const code = e?.error || 'unknown';
       const msgs = {
         'no-speech': 'No speech detected. Speak clearly closer to the mic and try again.',
         'not-allowed': 'Microphone permission denied. Allow mic access in browser settings (or use Chrome/Edge on localhost).',
         'service-not-allowed': 'Speech recognition service blocked by browser settings. Try Chrome or Edge.',
         'audio-capture': 'No microphone found. Check that your mic is plugged in and enabled.',
-        'network': 'Browser speech recognition service could not connect (common in embedded webviews). Open http://localhost:8080 in Google Chrome or Microsoft Edge.',
+        'network': 'Browser speech service could not connect (common in embedded webviews). Open http://localhost:8080 in Chrome/Edge — or set GEMINI_API_KEY in .env for server-side voice transcription.',
         'aborted': '',
       };
-      setVoiceStatus('');
       if (msgs[code] !== undefined) {
         if (msgs[code]) setVoiceError(msgs[code]);
       } else {
@@ -400,6 +465,21 @@ export default function App() {
     }
   };
 
+  const handleAddTopDish = async (dishId) => {
+    setActionError('');
+    try {
+      const updated = await apiFetch('/api/cart/items', {
+        method: 'POST',
+        body: JSON.stringify({ dish_id: dishId, quantity: 1, replace_existing_restaurant: true }),
+      });
+      setCart(updated);
+      setPreview(null);
+      setRightTab('cart');
+    } catch (err) {
+      setActionError(err.message);
+    }
+  };
+
   const handleQtyChange = async (dishId, nextQty) => {
     setActionError('');
     try {
@@ -496,7 +576,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-stone-50">
+    <div className="min-h-screen lg:h-screen flex flex-col bg-stone-50">
       {/* Top Navbar */}
       <header className="h-14 shrink-0 bg-white border-b border-stone-200 px-4 flex items-center justify-between">
         <div className="flex items-center gap-3">
@@ -652,9 +732,10 @@ export default function App() {
         </main>
 
         {/* Right Live Panel */}
-        <aside className="border-l border-stone-200 bg-white flex flex-col min-h-0">
-          <div className="grid grid-cols-3 border-b border-stone-200 text-xs font-semibold shrink-0">
+        <aside className="border-t lg:border-t-0 lg:border-l border-stone-200 bg-white flex flex-col min-h-[420px] lg:min-h-0">
+          <div className="grid grid-cols-4 border-b border-stone-200 text-xs font-semibold shrink-0">
             {[
+              { id: 'top', label: 'Top 5', icon: Sparkles },
               { id: 'cart', label: `Cart (${cart.item_count || 0})`, icon: ShoppingCart },
               { id: 'orders', label: `Orders (${orders.length})`, icon: PackageCheck },
               { id: 'group', label: 'Group', icon: Users },
@@ -681,6 +762,40 @@ export default function App() {
               <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{actionError}</span>
+              </div>
+            )}
+
+            {rightTab === 'top' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs text-stone-500">
+                  <span>Top safe picks in <strong className="text-stone-900">{user.city}</strong></span>
+                  <span className="uppercase font-medium text-emerald-700">{user.diet}</span>
+                </div>
+                {topDishes.length === 0 ? (
+                  <div className="text-center py-8 text-stone-400 text-xs">
+                    No safe dishes found for your current filters in {user.city}.
+                  </div>
+                ) : (
+                  topDishes.map((d) => (
+                    <div key={d.id} className="rounded-xl border border-stone-200 p-3 flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-stone-900 truncate">{d.name}</div>
+                        <div className="text-xs text-stone-500 truncate">{d.restaurant_name} · ★{d.rating} · ~{d.eta_minutes}m</div>
+                        <div className="text-xs text-stone-700 font-medium mt-0.5">
+                          ₹{Number(d.price).toFixed(0)} · {d.veg_type}
+                          {d.jain_friendly ? ' · Jain' : ''} · spice {d.spice_level}/5
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAddTopDish(d.id)}
+                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Add
+                      </button>
+                    </div>
+                  ))
+                )}
               </div>
             )}
 
@@ -809,7 +924,13 @@ export default function App() {
             setUser(updated);
             setPreview(null);
             setHvChecked(false);
+            if (Array.isArray(updated.top_dishes)) {
+              setTopDishes(updated.top_dishes);
+            }
             if (updated.city_changed) {
+              const topList = (updated.top_dishes || [])
+                .map((d) => `- **${d.name}** (${d.restaurant_name}) — **₹${Number(d.price).toFixed(0)}** · ★${d.rating} · ~${d.eta_minutes} min`)
+                .join('\n');
               setMessages((prev) => [
                 ...prev,
                 {
@@ -818,9 +939,18 @@ export default function App() {
                   content: `Location updated from **${oldCity}** to **${updated.city}**` +
                     (updated.cart_cleared ? ` · Previous **${oldCity}** cart cleared.` : '.'),
                 },
+                ...(topList
+                  ? [{
+                      id: `top-${Date.now()}`,
+                      role: 'assistant',
+                      content: `Here are the **top ${updated.top_dishes.length} safe items in ${updated.city}** for your profile (**${updated.diet.toUpperCase()}**):\n${topList}\n\nTell me which one you'd like, or check the **Top 5** tab on the right to add directly!`,
+                      tool_trace: [],
+                    }]
+                  : []),
               ]);
+              setRightTab('top');
             }
-            refreshData();
+            refreshData(updated.city);
           }}
         />
       )}

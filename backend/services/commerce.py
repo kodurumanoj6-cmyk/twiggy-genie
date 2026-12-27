@@ -1229,6 +1229,14 @@ def add_group_order_item(
         )
 
     if user is not None:
+        if grp.restaurant_id == rest.id and rest.city.strip().lower() != (user.city or "").strip().lower():
+            # Allow joining another city's group only if explicitly matched; block accidental cross-city host items
+            if grp.host_user_id == user.id and len(grp.items) == 0:
+                raise CommerceError(
+                    "CROSS_CITY_GROUP_ITEM",
+                    f"'{dish.name}' is in {rest.city}, but your active city is {user.city}. Pick a dish in {user.city}.",
+                    status_code=409,
+                )
         safe, reasons = validate_dish_for_user(dish, user.diet, user.allergens)
         if not safe:
             raise CommerceError("SAFETY_GUARDRAIL_BLOCKED", " ".join(reasons), status_code=422)
@@ -1247,5 +1255,24 @@ def add_group_order_item(
             allergens=list(dish.allergens) if isinstance(dish.allergens, list) else [],
         )
     )
+    db.commit()
+    return get_group_order(db, grp.share_code)
+
+
+def remove_group_order_item(db: Session, share_code: str, item_id: str) -> dict[str, Any]:
+    grp = db.query(GroupOrder).filter(GroupOrder.share_code == share_code.strip().upper()).first()
+    if not grp:
+        raise CommerceError("GROUP_NOT_FOUND", f"Group order '{share_code}' not found.", status_code=404)
+    item = (
+        db.query(GroupOrderItem)
+        .filter(GroupOrderItem.id == item_id, GroupOrderItem.group_order_id == grp.id)
+        .first()
+    )
+    if not item:
+        raise CommerceError("GROUP_ITEM_NOT_FOUND", "Group item not found.", status_code=404)
+    db.delete(item)
+    db.flush()
+    if db.query(GroupOrderItem).filter(GroupOrderItem.group_order_id == grp.id).count() == 0:
+        grp.restaurant_id = None
     db.commit()
     return get_group_order(db, grp.share_code)

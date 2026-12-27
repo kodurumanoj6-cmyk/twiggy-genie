@@ -498,7 +498,30 @@ def _run_deterministic_agent(
             "order": meta.get("order"),
         }
 
-    # --- 1. Explicit confirmation of pending preview ---
+    # --- 1. Explicit confirmation of pending preview OR offered safe dish ---
+    if _is_explicit_confirmation(user_message) and ctx.get("offered_dish_id") and not ctx.get("pending_confirmation_id"):
+        offered_id = ctx.pop("offered_dish_id")
+        if not cart_empty:
+            commerce.clear_cart(db, user)
+        add_res = call_tool_for_user(user.id, "add_to_cart", {"dish_id": offered_id, "quantity": 1, "replace_existing_restaurant": True})
+        _record_tool(trace, "add_to_cart", {"dish_id": offered_id, "quantity": 1}, add_res)
+        if add_res.get("ok") is False:
+            return finish(f"Couldn't add that dish: {add_res.get('message')}")
+        ctx["last_dish_id"] = offered_id
+        pv = call_tool_for_user(user.id, "preview_order", {"requested_budget": None})
+        _record_tool(trace, "preview_order", {}, pv)
+        if pv.get("ok") is not False:
+            ctx["pending_confirmation_id"] = pv["confirmation_id"]
+            ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
+        dish_name = add_res["items"][0]["name"] if add_res.get("items") else offered_id
+        return finish(
+            f"Added **{dish_name}** from **{add_res['restaurant']['name']}**!\n"
+            f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
+            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
+            f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+            {"preview": pv if pv.get("ok") is not False else None},
+        )
+
     if _is_explicit_confirmation(user_message) and ctx.get("pending_confirmation_id"):
         conf_id = ctx["pending_confirmation_id"]
         hv_ok = bool(high_value_confirmed or ctx.get("high_value_pending"))
@@ -600,8 +623,17 @@ def _run_deterministic_agent(
         ctx.pop("last_search_active", None)
         db.commit()
         return finish(
-            f"Updated your delivery location from **{old_city}** to **{m_city_cmd}** ({user.address}).{cleared_note} "
-            "What would you like to order here?",
+            f"Updated your delivery location from **{old_city}** to **{m_city_cmd}** ({user.address}).{cleared_note}\n\n"
+            + (
+                f"Here are the **top 5 safe items in {m_city_cmd}** right now:\n"
+                + "\n".join(
+                    f"- **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** · {d['veg_type']}"
+                    + (" · Jain" if d["jain_friendly"] else "")
+                    + f" · ★{d['rating']} · ~{d['eta_minutes']} min"
+                    for d in commerce.search_dishes_across_city(db, user, city=m_city_cmd, limit=15)[:5]
+                )
+                + "\n\nTell me which one you'd like to add, or ask for anything else!"
+            ),
             {"city_updated": m_city_cmd},
         )
 
@@ -726,6 +758,29 @@ def _run_deterministic_agent(
             )
         listing = "\n".join(f"- **{d['name']}** — ₹{d['price']:.0f} (spice {d['spice_level']}/5, {d['eta_minutes']} min)" for d in candidates[:4])
         return finish(f"Here are cheaper safe alternatives from **{cart['restaurant']['name']}**:\n{listing}")
+
+    # Also catch "yes add that" / "add it" when Genie just offered a closest safe alternative
+    if ctx.get("offered_dish_id") and re.search(r"\b(yes|yeah|yep|haan|ok|okay|sure|add that|add it|go ahead)\b", low):
+        offered_id = ctx.pop("offered_dish_id")
+        if not cart_empty:
+            commerce.clear_cart(db, user)
+        add_res = call_tool_for_user(user.id, "add_to_cart", {"dish_id": offered_id, "quantity": 1, "replace_existing_restaurant": True})
+        _record_tool(trace, "add_to_cart", {"dish_id": offered_id, "quantity": 1}, add_res)
+        if add_res.get("ok") is False:
+            return finish(f"Couldn't add that dish: {add_res.get('message')}")
+        ctx["last_dish_id"] = offered_id
+        pv = call_tool_for_user(user.id, "preview_order", {"requested_budget": None})
+        _record_tool(trace, "preview_order", {}, pv)
+        if pv.get("ok") is not False:
+            ctx["pending_confirmation_id"] = pv["confirmation_id"]
+            ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
+        dish_name = add_res["items"][0]["name"] if add_res.get("items") else offered_id
+        return finish(
+            f"Added **{dish_name}** from **{add_res['restaurant']['name']}**!\n"
+            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
+            f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+            {"preview": pv if pv.get("ok") is not False else None},
+        )
 
     # --- 9. Specific dish addition from previous search ("add that paneer dish") ---
     if re.search(r"\b(add|daal do|le lo)\b", low) and ctx.get("last_dishes"):
@@ -964,6 +1019,8 @@ def _run_deterministic_agent(
                 commerce.clear_cart(db, user)
             cheapest = min(matches, key=lambda d: _est_final_total(d, 1))
             est_total = _est_final_total(cheapest, 1)
+            ctx["offered_dish_id"] = cheapest["id"]
+            ctx.pop("pending_confirmation_id", None)
             return finish(
                 f"I searched open restaurants in **{city}**, but after adding delivery fees, platform fee, "
                 f"and 5% GST, no matching dish fits strictly within a total budget of **₹{budget:.0f}**.\n\n"
@@ -1017,11 +1074,23 @@ def _run_deterministic_agent(
         ctx["pending_confirmation_id"] = pv["confirmation_id"]
         ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
 
+    # Deduplicate options shown to user by (restaurant_name, dish_name), keeping the fastest/cheapest entry
+    unique_options: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for d in matches:
+        key = ((d.get("restaurant_name") or "").lower(), (d.get("name") or "").lower())
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        unique_options.append(d)
+        if len(unique_options) >= 3:
+            break
+
     options_md = "\n".join(
         f"- **{d['name']}** ({d['restaurant_name']}) — ₹{d['price']:.0f} (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
         + (" · Jain" if d["jain_friendly"] else "")
         + f" · spice {d['spice_level']}/5 · ~{d['eta_minutes']} min"
-        for d in matches[:3]
+        for d in unique_options
     )
 
     if pv.get("high_value_warning"):
