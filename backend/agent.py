@@ -7,6 +7,7 @@ All ordering actions execute through the exact same MCP tool registry
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import time
@@ -377,12 +378,78 @@ def _get_dish_terms(db: Session) -> list[str]:
     return _CACHED_DISH_TERMS
 
 
-def _extract_dish_query(db: Session, text: str) -> str | None:
+_FUZZY_STOPWORDS = {
+    "the", "and", "for", "with", "without", "under", "below", "above", "from",
+    "want", "need", "order", "show", "find", "give", "get", "some", "something",
+    "please", "pls", "food", "meal", "lunch", "dinner", "breakfast", "snack",
+    "snacks", "spicy", "mild", "light", "veg", "vegetarian", "nonveg", "jain",
+    "egg", "eggetarian", "fast", "faster", "quick", "mins", "min", "minutes",
+    "minute", "cheap", "cheaper", "best", "top", "rated", "good", "nice", "yes",
+    "confirm", "make", "two", "three", "add", "remove", "swap", "replace",
+    "change", "switch", "city", "location", "deliver", "track", "cancel",
+    "cart", "total", "price", "budget", "no", "not", "allergic", "allergy",
+    "free", "kuch", "bhej", "chahiye", "kar", "karo", "mera", "dikhao", "hai",
+}
+
+
+def _extract_dish_query_with_meta(db: Session, text: str) -> tuple[str | None, str | None]:
+    """Return (canonical_dish_term, original_matched_phrase_if_typo_corrected)."""
     low = text.lower()
-    for term in _get_dish_terms(db):
-        if re.search(rf"\b{re.escape(term)}\b", low):
-            return term
-    return None
+    terms = _get_dish_terms(db)
+
+    # 1. Exact MULTI-WORD phrase match first (longest wins, e.g. "veg dum biryani", "masala dosa")
+    for term in terms:
+        if " " in term and re.search(rf"\b{re.escape(term)}\b", low):
+            return term, None
+
+    # 2. Fuzzy MULTI-WORD n-gram match BEFORE single-word fallback
+    #    (so "muton biryani" -> "mutton biryani", NOT generic "biryani";
+    #     and "masla dosa" -> "masala dosa", NOT generic "dosa"!)
+    tokens = [t for t in re.findall(r"[a-z]+", low) if len(t) >= 3]
+    best_score = 0.0
+    best_term: str | None = None
+    best_raw: str | None = None
+    for n in (3, 2):
+        for i in range(0, len(tokens) - n + 1):
+            phrase = " ".join(tokens[i : i + n])
+            if all(w in _FUZZY_STOPWORDS for w in tokens[i : i + n]):
+                continue
+            for term in terms:
+                if " " not in term or abs(len(term) - len(phrase)) > 5:
+                    continue
+                score = difflib.SequenceMatcher(None, phrase, term).ratio()
+                if score > best_score and score >= 0.72:
+                    best_score = score
+                    best_term = term
+                    best_raw = phrase
+
+    if best_term:
+        return best_term, best_raw
+
+    # 3. Exact SINGLE-WORD match (e.g. "biryani", "dosa", "paneer")
+    for term in terms:
+        if " " not in term and re.search(rf"\b{re.escape(term)}\b", low):
+            return term, None
+
+    # 4. Fuzzy SINGLE-WORD match (e.g. "briyani" -> "biryani", "kichdi" -> "khichdi")
+    for tok in tokens:
+        if tok in _FUZZY_STOPWORDS or len(tok) < 4:
+            continue
+        for term in terms:
+            if " " in term or abs(len(term) - len(tok)) > 3:
+                continue
+            score = difflib.SequenceMatcher(None, tok, term).ratio()
+            if score > best_score and score >= 0.78:
+                best_score = score
+                best_term = term
+                best_raw = tok
+
+    return best_term, best_raw
+
+
+def _extract_dish_query(db: Session, text: str) -> str | None:
+    term, _raw = _extract_dish_query_with_meta(db, text)
+    return term
 
 
 def _base_dish_name(name: str) -> str:
@@ -394,14 +461,41 @@ def _extract_cuisine(text: str) -> str | None:
     for kw, cuisine in CUISINE_KEYWORDS.items():
         if re.search(rf"\b{re.escape(kw)}\b", low):
             return cuisine
+    # Fuzzy single-word cuisine match (e.g. "chinise" -> Chinese, "biriyani" -> Biryani)
+    for tok in re.findall(r"[a-z]+", low):
+        if len(tok) < 5 or tok in _FUZZY_STOPWORDS:
+            continue
+        matches = difflib.get_close_matches(tok, list(CUISINE_KEYWORDS.keys()), n=1, cutoff=0.78)
+        if matches:
+            return CUISINE_KEYWORDS[matches[0]]
     return None
+
+
+_CITY_ALIASES = {
+    "hyd": "Hyderabad",
+    "blr": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "bombay": "Mumbai",
+    "madras": "Chennai",
+    "poona": "Pune",
+    "new delhi": "Delhi",
+}
 
 
 def _extract_city(text: str) -> str | None:
     low = text.lower()
+    for alias, canon in _CITY_ALIASES.items():
+        if re.search(rf"\b{re.escape(alias)}\b", low):
+            return canon
     for c in CITIES:
         if re.search(rf"\b{c}\b", low):
             return "Bengaluru" if c == "bangalore" else c.title()
+    for tok in re.findall(r"[a-z]+", low):
+        if len(tok) < 5 or tok in _FUZZY_STOPWORDS:
+            continue
+        matches = difflib.get_close_matches(tok, CITIES, n=1, cutoff=0.78)
+        if matches:
+            return "Bengaluru" if matches[0] == "bangalore" else matches[0].title()
     return None
 
 
@@ -828,7 +922,45 @@ def _run_deterministic_agent(
             {"preview": pv if pv.get("ok") is not False else None},
         )
 
-    # --- 9. Specific dish addition from previous search ("add that paneer dish") ---
+    # --- 9a. Numbered option picker ("2", "#2", "pick 2", "add option 3", "second", "dusra") ---
+    if ctx.get("last_dishes"):
+        idx_map = {"first": 1, "pehla": 1, "second": 2, "dusra": 2, "third": 3, "teesra": 3, "fourth": 4, "fifth": 5}
+        pick_num = None
+        m_num = re.search(r"^\s*#?([1-5])\s*$", low) or re.search(
+            r"\b(?:pick|choose|select|option|number|num|add)\s*#?([1-5])\b", low
+        )
+        if m_num:
+            pick_num = int(m_num.group(1))
+        else:
+            for w, n in idx_map.items():
+                if re.search(rf"\b{w}\b", low) and re.search(r"\b(one|option|pick|add|choose|select|want|dish)?\b", low) and len(low.split()) <= 5:
+                    pick_num = n
+                    break
+        if pick_num and 1 <= pick_num <= len(ctx["last_dishes"]):
+            chosen = ctx["last_dishes"][pick_num - 1]
+            if not cart_empty:
+                commerce.clear_cart(db, user)
+            add_args = {"dish_id": chosen["id"], "quantity": 1, "replace_existing_restaurant": True}
+            add_res = call_tool_for_user(user.id, "add_to_cart", add_args)
+            _record_tool(trace, "add_to_cart", add_args, add_res)
+            if add_res.get("ok") is False:
+                return finish(f"Couldn't add **{chosen['name']}**: {add_res.get('message')}")
+            ctx["last_dish_id"] = chosen["id"]
+            ctx["last_restaurant_id"] = chosen["restaurant_id"]
+            pv = call_tool_for_user(user.id, "preview_order", {"requested_budget": ctx.get("last_budget")})
+            _record_tool(trace, "preview_order", {}, pv)
+            if pv.get("ok") is not False:
+                ctx["pending_confirmation_id"] = pv["confirmation_id"]
+                ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
+            return finish(
+                f"Selected option **#{pick_num}**: **{chosen['name']}** from **{chosen['restaurant_name']}**!\n"
+                f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
+                f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
+                f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+                {"preview": pv if pv.get("ok") is not False else None},
+            )
+
+    # --- 9b. Specific dish addition from previous search ("add that paneer dish") ---
     if re.search(r"\b(add|daal do|le lo)\b", low) and ctx.get("last_dishes"):
         target_dish = None
         for d in ctx["last_dishes"]:
@@ -865,7 +997,7 @@ def _run_deterministic_agent(
     wants_cheapest = bool(re.search(r"\b(cheap|cheapest|budget\s+friendly|lowest\s+price|sasta|affordable)\b", low))
     wants_other = bool(re.search(r"\b(other\s+option|different\s+option|show\s+more|more\s+option|next\s+option|another\s+restaurant|something\s+else)\b", low))
 
-    raw_dish_query = _extract_dish_query(db, user_message)
+    raw_dish_query, typo_raw = _extract_dish_query_with_meta(db, user_message)
 
     # Detect whether this turn is a follow-up filter refinement (e.g. "below 300", "under 25 mins",
     # "spicier", "top rated", "faster", "show cheaper", "in Hyderabad") that should preserve prior search intent!
@@ -926,6 +1058,33 @@ def _run_deterministic_agent(
         if not rest_match and num_m:
             rid = f"R{int(num_m.group(1)):03d}"
             rest_match = db.query(Restaurant).filter(Restaurant.id == rid).first()
+
+    # Guard against unrecognized dish names (e.g. "pizza", "burger", "shawarma")
+    # so Genie NEVER silently returns unrelated dishes like Idli Sambar!
+    generic_food_intent = bool(
+        re.search(
+            r"\b(food|meal|lunch|dinner|breakfast|snack|snacks|hungry|something|anything|spicy|spicier|light|mild|healthy|veg|vegetarian|nonveg|jain|egg|eggetarian|cheap|cheaper|fast|faster|quick|top|best|rated|recommend|under|below|budget|other|different|more|another|khana|teekha|halka|sasta|jaldi|bhook)\b",
+            low,
+        )
+    )
+    if (
+        not is_refinement
+        and not dish_query
+        and not cuisine
+        and budget is None
+        and max_eta is None
+        and min_rating is None
+        and not generic_food_intent
+        and not is_dish_conflict
+        and not rest_match
+        and not m_from
+        and 1 <= len(low.split()) <= 3
+    ):
+        return finish(
+            f"I couldn't find **{user_message.strip()}** in open restaurants in **{city}** right now. "
+            "Check the **Top 5** tab for available dishes, or ask for **Biryani, Dosa, Chinese, North Indian, Healthy, Street Food, Seafood, or Desserts**!",
+            {"dish_not_in_city": True},
+        )
 
     if rest_match:
         safe_desc, flagged, hits = sanitize_untrusted_text(rest_match.description)
@@ -1192,17 +1351,24 @@ def _run_deterministic_agent(
         if len(unique_options) >= 5:
             break
 
+    typo_note = (
+        f"*(Matched **{dish_query.title()}** from \"{typo_raw}\")*\n\n"
+        if (dish_query and typo_raw)
+        else ""
+    )
     heading = (
         f"Top **{len(unique_options)} {dish_query.title()}** options in **{city}**"
         if dish_query
         else f"Top **{len(unique_options)} safe matches** in **{city}**"
     )
     options_md = "\n".join(
-        f"- **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
+        f"{idx}. **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
         + (" · Jain" if d["jain_friendly"] else "")
         + f" · ★{d['rating']} · spice {d['spice_level']}/5 · ~{d['eta_minutes']} min"
-        for d in unique_options
+        for idx, d in enumerate(unique_options, start=1)
     )
+    # Keep ctx["last_dishes"] aligned 1-to-1 with the displayed numbered options 1..5!
+    ctx["last_dishes"] = unique_options
 
     if pv.get("high_value_warning"):
         return finish(
@@ -1219,12 +1385,12 @@ def _run_deterministic_agent(
         budget_note = f"\n\n⚠️ {pv['budget_warning']}"
 
     return finish(
-        f"{soy_chinese_note}{heading}:\n{options_md}\n\n"
-        f"I added **{qty}x {top_dish['name']}** from **{top_dish['restaurant_name']}** to your cart and prepared a preview:\n"
+        f"{soy_chinese_note}{typo_note}{heading}:\n{options_md}\n\n"
+        f"I added **#1 ({qty}x {top_dish['name']}** from **{top_dish['restaurant_name']})** to your cart and prepared a preview:\n"
         f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
         f"**Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
         f"Confirmation ID: `{pv['confirmation_id']}`{budget_note}\n\n"
-        "Reply **Yes, confirm** to place this order, or ask me to tweak quantity, swap spice level, or show cheaper alternatives!",
+        "Reply **Yes, confirm** to place this order, or type a number (**2**, **3**, ...) to switch options!",
         {"preview": pv, "top_dishes": unique_options},
     )
 

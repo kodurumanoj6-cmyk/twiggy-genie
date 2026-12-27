@@ -611,7 +611,7 @@ def test_city_switch_syncs_profile_cart_and_chat(client: TestClient):
     # 7. Offered safe alternative + "yes add that" actually adds that exact dish
     low_req = client.post("/api/chat/sync", json={"message": "dessert under 150", "conversation_id": conv_id}, headers=h)
     assert low_req.status_code == 200
-    if low_req.json()["meta"].get("budget_constraint_unmet"):
+    if "closest safe option" in low_req.json()["reply"].lower():
         yes_add = client.post("/api/chat/sync", json={"message": "yes add that", "conversation_id": conv_id}, headers=h)
         assert yes_add.status_code == 200
         assert yes_add.json()["cart"]["item_count"] == 1
@@ -633,3 +633,44 @@ def test_city_switch_syncs_profile_cart_and_chat(client: TestClient):
     removed = client.delete(f"/api/group-orders/{code}/items/{item_id}")
     assert removed.status_code == 200
     assert len(removed.json()["items"]) == 0
+
+
+def test_fuzzy_typos_numbered_pick_and_unknown_dish(client: TestClient):
+    """Typos like 'dum briyabni' must match Dum Biryani (NEVER Idli Sambar!),
+    unknown dishes like 'pizza' must fail honestly, and '2' switches to option #2."""
+    tok = _eval_token(client, diet="veg", allergens=["peanut"], city="Hyderabad", budget=500)
+    h = _headers(tok)
+
+    # 1. Exact typo from user screenshot: "dum briyabni"
+    r1 = client.post("/api/chat/sync", json={"message": "dum briyabni"}, headers=h)
+    assert r1.status_code == 200
+    b1 = r1.json()
+    conv_id = b1["conversation_id"]
+    assert "dum biryani" in b1["reply"].lower()
+    assert "idli sambar" not in b1["reply"].lower()
+    assert b1["cart"]["items"] and "biryani" in b1["cart"]["items"][0]["name"].lower()
+    top_opts = b1["meta"].get("top_dishes") or []
+    assert len(top_opts) >= 2
+    assert all("biryani" in d["name"].lower() for d in top_opts)
+
+    # 2. Pick option #2 directly by typing "2"
+    r2 = client.post("/api/chat/sync", json={"message": "2", "conversation_id": conv_id}, headers=h)
+    assert r2.status_code == 200
+    assert r2.json()["cart"]["items"][0]["dish_id"] == top_opts[1]["id"]
+    assert r2.json()["preview"] is not None
+
+    # 3. Unknown dish "pizza" must NOT dump Idli Sambar
+    r3 = client.post("/api/chat/sync", json={"message": "pizza", "conversation_id": conv_id}, headers=h)
+    assert r3.status_code == 200
+    assert "couldn't find" in r3.json()["reply"].lower()
+    assert "idli sambar" not in r3.json()["reply"].lower()
+
+    # 4. Typo multi-word nonveg dish for veg user -> explains conflict instead of silently matching generic "biryani"!
+    r_nv = client.post("/api/chat/sync", json={"message": "muton biryani", "conversation_id": conv_id}, headers=h)
+    assert r_nv.status_code == 200
+    assert "nonveg" in r_nv.json()["reply"].lower() and "veg" in r_nv.json()["reply"].lower()
+
+    # 5. Typo city switch: "switch city to mubai" -> Mumbai
+    r4 = client.post("/api/chat/sync", json={"message": "switch city to mubai", "conversation_id": conv_id}, headers=h)
+    assert r4.status_code == 200
+    assert r4.json()["meta"].get("city_updated") == "Mumbai"
