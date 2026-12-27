@@ -420,6 +420,9 @@ export default function App() {
         } else if (event === 'done') {
           setConversationId(payload.conversation_id);
           setCart(payload.cart);
+          if (Array.isArray(payload.meta?.top_dishes) && payload.meta.top_dishes.length > 0) {
+            setTopDishes(payload.meta.top_dishes);
+          }
           if (payload.meta?.city_updated) {
             const newCity = payload.meta.city_updated;
             setUser((prev) => (prev ? { ...prev, city: newCity, address: `${newCity} City Center` } : prev));

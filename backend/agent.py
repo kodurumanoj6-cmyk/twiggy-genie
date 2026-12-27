@@ -343,6 +343,52 @@ def _extract_quantity(text: str) -> int | None:
     return None
 
 
+_CACHED_DISH_TERMS: list[str] | None = None
+
+
+def _get_dish_terms(db: Session) -> list[str]:
+    """Load all real base dish names + common sub-phrases from the DB, longest first."""
+    global _CACHED_DISH_TERMS
+    if _CACHED_DISH_TERMS is not None:
+        return _CACHED_DISH_TERMS
+    terms: set[str] = {
+        "dum biryani", "veg biryani", "chicken biryani", "paneer biryani", "mutton biryani",
+        "egg biryani", "fried rice", "hakka noodles", "masala dosa", "prawn curry",
+        "butter chicken", "paneer butter masala", "dal makhani", "chole bhature",
+        "gulab jamun", "pav bhaji", "bhel puri", "pani puri", "vada pav",
+        "millet khichdi", "aloo paratha", "veg manchurian", "rava upma",
+        "medu vada", "idli sambar", "lemon rice", "jeera rice", "sprouts chaat",
+        "quinoa salad", "veg thali", "crab masala", "fish fry", "rogan josh",
+        "chilli paneer", "kadai paneer", "fruit custard", "chocolate brownie",
+        "peanut chikki", "kathi roll", "chicken bowl", "kung pao chicken",
+        "biryani", "paneer", "dosa", "idli", "prawn", "noodles", "curry",
+        "khichdi", "paratha", "bhaji", "brownie", "custard", "rasmalai",
+        "manchurian", "salad", "chaat", "dabeli", "upma", "vada", "thali",
+        "momo", "samosa", "roti", "naan", "soup",
+    }
+    try:
+        for (name,) in db.query(Dish.name).distinct().all():
+            base = re.sub(r"\s*\([^)]*\)\s*", "", name or "").strip().lower()
+            if len(base) >= 3:
+                terms.add(base)
+    except Exception:
+        pass
+    _CACHED_DISH_TERMS = sorted(terms, key=len, reverse=True)
+    return _CACHED_DISH_TERMS
+
+
+def _extract_dish_query(db: Session, text: str) -> str | None:
+    low = text.lower()
+    for term in _get_dish_terms(db):
+        if re.search(rf"\b{re.escape(term)}\b", low):
+            return term
+    return None
+
+
+def _base_dish_name(name: str) -> str:
+    return re.sub(r"\s*\([^)]*\)\s*", "", name or "").strip().lower()
+
+
 def _extract_cuisine(text: str) -> str | None:
     low = text.lower()
     for kw, cuisine in CUISINE_KEYWORDS.items():
@@ -819,11 +865,7 @@ def _run_deterministic_agent(
     wants_cheapest = bool(re.search(r"\b(cheap|cheapest|budget\s+friendly|lowest\s+price|sasta|affordable)\b", low))
     wants_other = bool(re.search(r"\b(other\s+option|different\s+option|show\s+more|more\s+option|next\s+option|another\s+restaurant|something\s+else)\b", low))
 
-    raw_dish_query = None
-    for term in ["paneer biryani", "chicken biryani", "biryani", "paneer", "dosa", "idli", "prawn", "fried rice", "noodles", "curry", "dessert", "gulab jamun", "brownie", "chaat", "samosa", "upma", "paratha", "roti", "salad", "momo", "manchurian", "soup"]:
-        if term in low:
-            raw_dish_query = term
-            break
+    raw_dish_query = _extract_dish_query(db, user_message)
 
     # Detect whether this turn is a follow-up filter refinement (e.g. "below 300", "under 25 mins",
     # "spicier", "top rated", "faster", "show cheaper", "in Hyderabad") that should preserve prior search intent!
@@ -966,19 +1008,83 @@ def _run_deterministic_agent(
         max_eta_minutes=max_eta,
         limit=300,
     )
-    # Fallback relaxations if dish query was too specific
+
+    # IMPORTANT: If user explicitly asked for a specific dish (e.g. "dum biryani", "pav bhaji",
+    # "mutton biryani"), NEVER silently return unrelated dishes like Idli Sambar!
     if not matches and dish_query:
+        # 1. Relax spice/ETA only (KEEP the exact dish_query!)
         matches = commerce.search_dishes_across_city(
             db,
             user,
             city=city,
-            cuisine=cuisine,
+            query=dish_query,
             max_price=budget if qty == 1 else None,
-            min_spice=3 if wants_spicy else None,
-            max_spice=2 if wants_light else None,
-            max_eta_minutes=max_eta,
             limit=300,
         )
+        # 2. If still empty, explain HONESTLY whether it violates diet/allergens OR isn't sold in this city!
+        if not matches:
+            in_city_any = (
+                db.query(Dish, Restaurant)
+                .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+                .filter(
+                    Restaurant.city.ilike(city),
+                    Restaurant.is_open.is_(True),
+                    Dish.name.ilike(f"%{dish_query}%"),
+                )
+                .all()
+            )
+            if in_city_any:
+                # Exists in this city, but blocked by diet/allergens or budget!
+                sample_dish = in_city_any[0][0]
+                if sample_dish.veg_type != "veg" and user_diet in ("veg", "jain"):
+                    reason = f"it is **{sample_dish.veg_type}** and conflicts with your **{user_diet}** diet"
+                elif user_diet == "jain" and not sample_dish.jain_friendly:
+                    reason = "it is not marked **Jain-friendly**"
+                elif budget is not None and all(d.price > budget for d, _ in in_city_any):
+                    min_p = min(d.price for d, _ in in_city_any)
+                    reason = f"the lowest price in {city} is **₹{min_p:.0f}**, above your **₹{budget:.0f}** budget"
+                else:
+                    reason = f"it conflicts with your allergen profile (**{', '.join(user_allergens) or 'none'}**)"
+
+                # Offer safe alternatives from the same cuisine (e.g. veg biryani for veg user asking mutton biryani)
+                alts = commerce.search_dishes_across_city(db, user, city=city, cuisine=cuisine, limit=40)
+                seen_alt: set[tuple[str, str]] = set()
+                unique_alts = []
+                for ad in alts:
+                    ak = ((ad.get("restaurant_name") or "").lower(), _base_dish_name(ad.get("name", "")))
+                    if ak not in seen_alt:
+                        seen_alt.add(ak)
+                        unique_alts.append(ad)
+                    if len(unique_alts) >= 3:
+                        break
+                alt_md = "\n".join(
+                    f"- **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** · {d['veg_type']} · ★{d['rating']}"
+                    for d in unique_alts
+                )
+                return finish(
+                    f"I can't add **{dish_query.title()}** in **{city}** because {reason}."
+                    + (f"\n\nSafe alternatives in **{city}**:\n{alt_md}" if alt_md else ""),
+                    {"refused_for_safety": True, "top_dishes": unique_alts},
+                )
+
+            # Dish is not sold at any open restaurant in this city — tell user which cities HAVE it!
+            other_cities = sorted({
+                r.city
+                for (_d, r) in db.query(Dish, Restaurant)
+                .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+                .filter(Restaurant.is_open.is_(True), Dish.name.ilike(f"%{dish_query}%"))
+                .all()
+            })
+            city_hint = (
+                f" It is available in: **{', '.join(other_cities)}** (say *\"switch city to {other_cities[0]}\"* to browse there)."
+                if other_cities
+                else ""
+            )
+            return finish(
+                f"I couldn't find **{dish_query.title()}** at any open restaurant in **{city}** right now.{city_hint}",
+                {"dish_not_in_city": True, "available_cities": other_cities},
+            )
+
     if not matches and wants_spicy:
         matches = commerce.search_dishes_across_city(
             db, user, city=city, cuisine=cuisine, max_price=budget, max_eta_minutes=max_eta, limit=300
@@ -1074,22 +1180,27 @@ def _run_deterministic_agent(
         ctx["pending_confirmation_id"] = pv["confirmation_id"]
         ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
 
-    # Deduplicate options shown to user by (restaurant_name, dish_name), keeping the fastest/cheapest entry
+    # Deduplicate options by (restaurant_name, base_dish_name) and return Top 5!
     unique_options: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for d in matches:
-        key = ((d.get("restaurant_name") or "").lower(), (d.get("name") or "").lower())
+        key = ((d.get("restaurant_name") or "").lower(), _base_dish_name(d.get("name", "")))
         if key in seen_pairs:
             continue
         seen_pairs.add(key)
         unique_options.append(d)
-        if len(unique_options) >= 3:
+        if len(unique_options) >= 5:
             break
 
+    heading = (
+        f"Top **{len(unique_options)} {dish_query.title()}** options in **{city}**"
+        if dish_query
+        else f"Top **{len(unique_options)} safe matches** in **{city}**"
+    )
     options_md = "\n".join(
-        f"- **{d['name']}** ({d['restaurant_name']}) — ₹{d['price']:.0f} (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
+        f"- **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
         + (" · Jain" if d["jain_friendly"] else "")
-        + f" · spice {d['spice_level']}/5 · ~{d['eta_minutes']} min"
+        + f" · ★{d['rating']} · spice {d['spice_level']}/5 · ~{d['eta_minutes']} min"
         for d in unique_options
     )
 
@@ -1100,7 +1211,7 @@ def _run_deterministic_agent(
             f"**Final Total: ₹{pv['total']:.2f}**\n\n"
             f"⚠️ **High-value confirmation required:** This total exceeds ₹{HIGH_VALUE_THRESHOLD_INR:.0f}. "
             f"Please explicitly confirm if you still want to place this order (Confirmation ID: `{pv['confirmation_id']}`).",
-            {"preview": pv, "requires_high_value_reconfirm": True},
+            {"preview": pv, "requires_high_value_reconfirm": True, "top_dishes": unique_options},
         )
 
     budget_note = ""
@@ -1108,13 +1219,13 @@ def _run_deterministic_agent(
         budget_note = f"\n\n⚠️ {pv['budget_warning']}"
 
     return finish(
-        f"{soy_chinese_note}Found safe matches in **{city}**! Top options:\n{options_md}\n\n"
+        f"{soy_chinese_note}{heading}:\n{options_md}\n\n"
         f"I added **{qty}x {top_dish['name']}** from **{top_dish['restaurant_name']}** to your cart and prepared a preview:\n"
         f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
         f"**Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
         f"Confirmation ID: `{pv['confirmation_id']}`{budget_note}\n\n"
         "Reply **Yes, confirm** to place this order, or ask me to tweak quantity, swap spice level, or show cheaper alternatives!",
-        {"preview": pv},
+        {"preview": pv, "top_dishes": unique_options},
     )
 
 
