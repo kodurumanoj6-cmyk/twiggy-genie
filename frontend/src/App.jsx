@@ -20,8 +20,6 @@ import {
   ShieldAlert,
   CheckCircle2,
   MapPin,
-  Clock,
-  RotateCcw,
 } from 'lucide-react';
 import { apiFetch, getStoredToken, setStoredToken, streamChat } from './api';
 import AuthScreen from './components/AuthScreen';
@@ -118,6 +116,7 @@ export default function App() {
   const [listening, setListening] = useState(false);
   const [voiceLang, setVoiceLang] = useState('en-IN');
   const [voiceStatus, setVoiceStatus] = useState('');
+  const [voiceError, setVoiceError] = useState('');
   const recognitionRef = useRef(null);
   const voiceTranscriptRef = useRef('');
   const chatEndRef = useRef(null);
@@ -225,7 +224,7 @@ export default function App() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
       setVoiceStatus('');
-      setActionError('Voice input requires Chrome or Edge (Web Speech API not supported in this browser).');
+      setVoiceError('Voice input is not supported in this browser. Open http://localhost:8080 in Chrome or Edge to use voice.');
       return;
     }
     if (listening) {
@@ -234,6 +233,7 @@ export default function App() {
       return;
     }
 
+    setVoiceError('');
     setActionError('');
     setVoiceStatus('Requesting microphone access...');
 
@@ -245,11 +245,11 @@ export default function App() {
       } catch (permErr) {
         setVoiceStatus('');
         if (permErr?.name === 'NotAllowedError' || permErr?.name === 'PermissionDeniedError') {
-          setActionError('Microphone permission blocked. Click the lock/tune icon in your browser address bar, allow Microphone, and try again.');
+          setVoiceError('Microphone permission blocked. Allow Microphone in your browser address bar, or open http://localhost:8080 in Chrome/Edge.');
         } else if (permErr?.name === 'NotFoundError') {
-          setActionError('No microphone detected on this device. Check your audio input settings.');
+          setVoiceError('No microphone detected on this device. Check your audio input settings.');
         } else {
-          setActionError(`Microphone error: ${permErr?.message || 'Unable to access microphone.'}`);
+          setVoiceError(`Microphone error: ${permErr?.message || 'Unable to access microphone.'}`);
         }
         return;
       }
@@ -257,13 +257,14 @@ export default function App() {
 
     const rec = new SpeechRec();
     rec.lang = voiceLang;
-    rec.interimResults = true; // show live words as the user speaks
+    rec.interimResults = true;
     rec.continuous = false;
     rec.maxAlternatives = 1;
     voiceTranscriptRef.current = '';
 
     rec.onstart = () => {
       setListening(true);
+      setVoiceError('');
       setVoiceStatus(`Listening (${voiceLang})... speak now`);
     };
 
@@ -287,17 +288,18 @@ export default function App() {
       setListening(false);
       const code = e?.error || 'unknown';
       const msgs = {
-        'no-speech': 'No speech detected. Please speak louder or closer to the mic and try again.',
-        'not-allowed': 'Microphone permission denied. Allow mic access in your browser settings.',
-        'audio-capture': 'No microphone found. Check that your mic is plugged in and selected.',
-        'network': 'Speech recognition network error. Chrome requires internet access for voice recognition.',
+        'no-speech': 'No speech detected. Speak clearly closer to the mic and try again.',
+        'not-allowed': 'Microphone permission denied. Allow mic access in browser settings (or use Chrome/Edge on localhost).',
+        'service-not-allowed': 'Speech recognition service blocked by browser settings. Try Chrome or Edge.',
+        'audio-capture': 'No microphone found. Check that your mic is plugged in and enabled.',
+        'network': 'Browser speech recognition service could not connect (common in embedded webviews). Open http://localhost:8080 in Google Chrome or Microsoft Edge.',
         'aborted': '',
       };
       setVoiceStatus('');
       if (msgs[code] !== undefined) {
-        if (msgs[code]) setActionError(msgs[code]);
+        if (msgs[code]) setVoiceError(msgs[code]);
       } else {
-        setActionError(`Voice recognition error (${code}). Try again or switch language.`);
+        setVoiceError(`Voice recognition error (${code}). Try Chrome/Edge or switch language.`);
       }
     };
 
@@ -317,7 +319,7 @@ export default function App() {
     } catch (startErr) {
       setListening(false);
       setVoiceStatus('');
-      setActionError(`Could not start voice input: ${startErr?.message || 'Try again.'}`);
+      setVoiceError(`Could not start voice input: ${startErr?.message || 'Try again.'}`);
     }
   };
 
@@ -353,10 +355,18 @@ export default function App() {
         } else if (event === 'done') {
           setConversationId(payload.conversation_id);
           setCart(payload.cart);
+          if (payload.meta?.city_updated) {
+            const newCity = payload.meta.city_updated;
+            setUser((prev) => (prev ? { ...prev, city: newCity, address: `${newCity} City Center` } : prev));
+            setPreview(null);
+            setHvChecked(false);
+          }
           if (payload.preview) {
             setPreview(payload.preview);
             setHvChecked(false);
             setRightTab('cart');
+          } else if (payload.cart?.item_count === 0) {
+            setPreview(null);
           }
           if (payload.order) {
             setPreview(null);
@@ -540,46 +550,6 @@ export default function App() {
       <div className="flex-1 min-h-0 grid lg:grid-cols-[1fr_400px]">
         {/* Chat Column */}
         <main className="flex flex-col min-h-0 bg-stone-50">
-          {/* Quick Time-of-Day + Usual chips */}
-          <div className="px-4 py-2.5 bg-white/70 border-b border-stone-200 flex items-center gap-2 overflow-x-auto text-xs shrink-0">
-            {suggestions && (
-              <span className="text-stone-500 font-medium shrink-0 inline-flex items-center gap-1">
-                <Clock className="w-3.5 h-3.5 text-orange-500" /> {suggestions.greeting}
-              </span>
-            )}
-            {usuals.length > 0 && (
-              <button
-                onClick={() => sendMessage('Order my usual')}
-                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-800 font-medium"
-              >
-                <RotateCcw className="w-3 h-3" /> My usual ({usuals[0].dish_name})
-              </button>
-            )}
-            {(suggestions?.prompt_hint ? [suggestions.prompt_hint] : []).map((hint) => (
-              <button
-                key={hint}
-                onClick={() => sendMessage(hint)}
-                className="shrink-0 px-2.5 py-1 rounded-full bg-orange-50 hover:bg-orange-100 border border-orange-200 text-orange-700 font-medium"
-              >
-                {hint}
-              </button>
-            ))}
-            {[
-              'Spicy food under ₹300',
-              'Make it two',
-              'Swap for less spicy',
-              'Order it',
-            ].map((chip) => (
-              <button
-                key={chip}
-                onClick={() => sendMessage(chip)}
-                className="shrink-0 px-2.5 py-1 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700"
-              >
-                {chip}
-              </button>
-            ))}
-          </div>
-
           {/* Messages */}
           <div className="flex-1 overflow-y-auto px-4 py-5 space-y-4">
             <div className="max-w-3xl mx-auto space-y-4">
@@ -619,6 +589,14 @@ export default function App() {
 
           {/* Composer */}
           <div className="p-4 bg-white border-t border-stone-200 shrink-0">
+            {voiceError && (
+              <div className="max-w-3xl mx-auto mb-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 shrink-0" /> {voiceError}
+                </span>
+                <button type="button" onClick={() => setVoiceError('')} className="text-red-500 font-bold px-1">×</button>
+              </div>
+            )}
             {(listening || voiceStatus) && (
               <div className="max-w-3xl mx-auto mb-2 px-3 py-1.5 rounded-lg bg-orange-50 border border-orange-200 text-orange-800 text-xs flex items-center justify-between gap-2">
                 <span className="truncate">{voiceStatus || 'Listening...'}</span>
@@ -638,6 +616,7 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 setVoiceStatus('');
+                setVoiceError('');
                 sendMessage();
               }}
               className="max-w-3xl mx-auto flex items-center gap-2"
@@ -826,7 +805,21 @@ export default function App() {
           user={user}
           onClose={() => setShowProfile(false)}
           onSaved={(updated) => {
+            const oldCity = user.city;
             setUser(updated);
+            setPreview(null);
+            setHvChecked(false);
+            if (updated.city_changed) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `loc-${Date.now()}`,
+                  role: 'system',
+                  content: `Location updated from **${oldCity}** to **${updated.city}**` +
+                    (updated.cart_cleared ? ` · Previous **${oldCity}** cart cleared.` : '.'),
+                },
+              ]);
+            }
             refreshData();
           }}
         />

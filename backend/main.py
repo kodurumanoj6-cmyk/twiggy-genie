@@ -304,32 +304,82 @@ def update_profile(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    prev_city = (user.city or "").strip().lower()
+    prev_diet = (user.diet or "").strip().lower()
+    prev_allergens = sorted(normalize_allergens(user.allergens))
+    city_changed = False
+    safety_changed = False
+    cart_cleared = False
+
     if payload.name is not None:
         user.name = payload.name.strip() or user.name
     if payload.city is not None:
-        user.city = payload.city.strip() or user.city
-        if payload.lat is None or payload.lng is None:
-            lat, lng = city_default_coords(user.city)
-            user.lat = lat
-            user.lng = lng
-    if payload.address is not None:
+        new_city = payload.city.strip() or user.city
+        if new_city.lower() != prev_city:
+            city_changed = True
+            user.city = new_city
+            if payload.lat is None or payload.lng is None:
+                lat, lng = city_default_coords(user.city)
+                user.lat = lat
+                user.lng = lng
+            # If user didn't supply a custom address for the new city, reset address to new city center
+            if payload.address is None or payload.address.strip().lower().endswith(prev_city) or "city center" in (payload.address or "").lower():
+                user.address = f"{new_city} City Center"
+            else:
+                user.address = payload.address.strip()
+        elif payload.address is not None:
+            user.address = payload.address.strip() or user.address
+    elif payload.address is not None:
         user.address = payload.address.strip() or user.address
+
     if payload.lat is not None:
         user.lat = float(payload.lat)
     if payload.lng is not None:
         user.lng = float(payload.lng)
     if payload.diet is not None:
         try:
-            user.diet = normalize_diet(payload.diet)
+            new_diet = normalize_diet(payload.diet)
+            if new_diet != prev_diet:
+                safety_changed = True
+            user.diet = new_diet
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
     if payload.allergens is not None:
-        user.allergens = normalize_allergens(payload.allergens)
+        new_algs = normalize_allergens(payload.allergens)
+        if sorted(new_algs) != prev_allergens:
+            safety_changed = True
+        user.allergens = new_algs
     if payload.default_budget is not None:
         user.default_budget = float(payload.default_budget)
+
+    # Clear stale cart items from the old city so cross-city ETAs/fees can never happen
+    if city_changed:
+        current_cart = commerce.view_cart(db, user)
+        if current_cart.get("restaurant") and current_cart["restaurant"]["city"].strip().lower() != user.city.strip().lower():
+            commerce.clear_cart(db, user)
+            cart_cleared = True
+
+    # Reset stale search city / pending confirmations across active conversations
+    if city_changed or safety_changed:
+        convs = db.query(Conversation).filter(Conversation.user_id == user.id).all()
+        for conv in convs:
+            ctx = dict(conv.context or {})
+            if city_changed:
+                ctx["last_city"] = user.city
+                ctx.pop("last_dishes", None)
+                ctx.pop("last_restaurant_id", None)
+                ctx.pop("last_dish_id", None)
+                ctx.pop("last_search_active", None)
+            ctx.pop("pending_confirmation_id", None)
+            ctx.pop("high_value_pending", None)
+            conv.context = ctx
+
     db.commit()
     db.refresh(user)
-    return _serialize_user(user)
+    out = _serialize_user(user)
+    out["city_changed"] = city_changed
+    out["cart_cleared"] = cart_cleared
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +798,10 @@ if FRONTEND_DIST.exists():
             return FileResponse(str(candidate))
         index_file = FRONTEND_DIST / "index.html"
         if index_file.exists():
-            return FileResponse(str(index_file))
+            return FileResponse(
+                str(index_file),
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"},
+            )
         raise HTTPException(status_code=404, detail="Frontend build not found")
 
 

@@ -30,6 +30,7 @@ from backend.mcp_server import call_tool_for_user
 from backend.models import Conversation, Dish, Message, Order, Restaurant, User
 from backend.services import commerce
 from backend.services.commerce import CommerceError
+from backend.services.eta import city_default_coords
 from backend.services.guardrails import (
     detect_prompt_injection,
     normalize_allergens,
@@ -574,6 +575,36 @@ def _run_deterministic_agent(
               f"**Total: ₹{cart['total']:.2f}** (ETA ~{cart['eta_minutes']} mins)."
         )
 
+    # --- 4b. Explicit location / city switch in chat ---
+    m_city_cmd = _extract_city(user_message)
+    if m_city_cmd and re.search(
+        r"\b(change|switch|set|update|move|deliver\s+to|i\s*(?:am|'m)\s+in|location|city\s+to)\b",
+        low,
+    ) and not re.search(r"\b(biryani|paneer|dosa|food|spicy|dessert|lunch|dinner|breakfast|chinese|jain|veg|under|below)\b", low):
+        old_city = user.city
+        user.city = m_city_cmd
+        lat, lng = city_default_coords(m_city_cmd)
+        user.lat = lat
+        user.lng = lng
+        user.address = f"{m_city_cmd} City Center"
+        cleared_note = ""
+        if cart.get("restaurant") and cart["restaurant"]["city"].strip().lower() != m_city_cmd.lower():
+            commerce.clear_cart(db, user)
+            cleared_note = f" I cleared your previous **{old_city}** cart so delivery times stay accurate."
+        ctx["last_city"] = m_city_cmd
+        ctx.pop("pending_confirmation_id", None)
+        ctx.pop("high_value_pending", None)
+        ctx.pop("last_dishes", None)
+        ctx.pop("last_restaurant_id", None)
+        ctx.pop("last_dish_id", None)
+        ctx.pop("last_search_active", None)
+        db.commit()
+        return finish(
+            f"Updated your delivery location from **{old_city}** to **{m_city_cmd}** ({user.address}).{cleared_note} "
+            "What would you like to order here?",
+            {"city_updated": m_city_cmd},
+        )
+
     # --- 5. Ambiguous request check ---
     clarify = _is_ambiguous_request(user_message, cart_empty)
     if clarify:
@@ -625,6 +656,8 @@ def _run_deterministic_agent(
 
     # --- 8. Cart modifications: remove / update quantity / swap less spicy / cheaper ---
     if not cart_empty and re.search(r"\b(remove|delete|clear cart|hata do|nikal do)\b", low):
+        ctx.pop("pending_confirmation_id", None)
+        ctx.pop("high_value_pending", None)
         if "clear" in low:
             commerce.clear_cart(db, user)
             return finish("I've cleared your cart.")
@@ -634,6 +667,8 @@ def _run_deterministic_agent(
         return finish(f"Removed that item from your cart. Current total: **₹{updated['total']:.2f}**.")
 
     if not cart_empty and re.search(r"\b(make it|do kar do|teen kar do|add one more|one more|ek aur|qty|quantity)\b", low):
+        ctx.pop("pending_confirmation_id", None)
+        ctx.pop("high_value_pending", None)
         qty = _extract_quantity(user_message)
         target_item = next(
             (i for i in cart["items"] if i["dish_id"] == ctx.get("last_dish_id")),
@@ -662,6 +697,8 @@ def _run_deterministic_agent(
             return finish(f"Couldn't update quantity: {exc.message}")
 
     if not cart_empty and re.search(r"\b(less spicy|milder|kam teekha|swap|replace|cheaper alternative|cheaper)\b", low):
+        ctx.pop("pending_confirmation_id", None)
+        ctx.pop("high_value_pending", None)
         rest_id = cart["restaurant"]["id"]
         current_item = next(
             (i for i in cart["items"] if i["dish_id"] == ctx.get("last_dish_id")),

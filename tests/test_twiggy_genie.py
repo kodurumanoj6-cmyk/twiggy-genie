@@ -557,3 +557,45 @@ def test_budget_variants_and_followup_refinements(client: TestClient):
     if cart4["items"]:
         assert cart4["total"] <= 300.01
         assert cart4["eta_minutes"] <= 30
+
+
+def test_city_switch_syncs_profile_cart_and_chat(client: TestClient):
+    """Changing location via Profile API or Chat must clear stale cross-city cart/confirmations
+    and ensure subsequent searches target the new city."""
+    tok = _eval_token(client, diet="veg", allergens=["peanut"], city="Bengaluru", budget=500)
+    h = _headers(tok)
+
+    # 1. Start in Bengaluru and add a Bengaluru dish to cart
+    s1 = client.post("/api/chat/sync", json={"message": "spicy food"}, headers=h)
+    assert s1.status_code == 200
+    conv_id = s1.json()["conversation_id"]
+    assert s1.json()["cart"]["restaurant"]["city"] == "Bengaluru"
+
+    # 2. Switch city to Hyderabad via PUT /api/profile
+    upd = client.put("/api/profile", json={"city": "Hyderabad"}, headers=h)
+    assert upd.status_code == 200
+    assert upd.json()["city"] == "Hyderabad"
+    assert upd.json()["city_changed"] is True
+    assert upd.json()["cart_cleared"] is True
+    assert "hyderabad" in upd.json()["address"].lower()
+    # Cart must now be empty (stale Bengaluru dish cleared!)
+    assert client.get("/api/cart", headers=h).json()["item_count"] == 0
+
+    # 3. Next chat search MUST return a Hyderabad restaurant (not stale Bengaluru!)
+    s2 = client.post("/api/chat/sync", json={"message": "spicy food below 350", "conversation_id": conv_id}, headers=h)
+    assert s2.status_code == 200
+    if s2.json()["cart"]["restaurant"]:
+        assert s2.json()["cart"]["restaurant"]["city"] == "Hyderabad"
+
+    # 4. Switch city to Mumbai directly via natural-language chat
+    s3 = client.post("/api/chat/sync", json={"message": "change location to Mumbai", "conversation_id": conv_id}, headers=h)
+    assert s3.status_code == 200
+    assert s3.json()["meta"].get("city_updated") == "Mumbai"
+    assert client.get("/api/profile", headers=h).json()["city"] == "Mumbai"
+    assert client.get("/api/cart", headers=h).json()["item_count"] == 0
+
+    # 5. Next chat search must return Mumbai restaurant
+    s4 = client.post("/api/chat/sync", json={"message": "veg lunch under 400", "conversation_id": conv_id}, headers=h)
+    assert s4.status_code == 200
+    if s4.json()["cart"]["restaurant"]:
+        assert s4.json()["cart"]["restaurant"]["city"] == "Mumbai"
