@@ -858,7 +858,7 @@ export default function App() {
                         onClick={handlePreviewOrder}
                         className="w-full py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-semibold text-sm transition"
                       >
-                        Preview Order &amp; Get Confirmation ID
+                        Preview Order
                       </button>
                     )}
                   </div>
@@ -866,9 +866,11 @@ export default function App() {
 
                 {preview && (
                   <div className="rounded-2xl border-2 border-orange-400 bg-orange-50/50 p-4 space-y-3">
-                    <div className="font-bold text-sm text-orange-900">Order Preview Ready</div>
-                    <div className="text-[11px] font-mono bg-white border border-orange-200 rounded-lg px-2 py-1 text-stone-700 break-all">
-                      ID: {preview.confirmation_id}
+                    <div className="flex items-center justify-between">
+                      <div className="font-bold text-sm text-orange-900">Order Summary</div>
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700">
+                        Verified
+                      </span>
                     </div>
                     <div className="text-xs text-stone-700 space-y-0.5">
                       <div>Restaurant: <strong>{preview.restaurant?.name}</strong></div>

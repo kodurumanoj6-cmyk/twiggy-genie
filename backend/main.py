@@ -372,6 +372,8 @@ def update_profile(
                 ctx.pop("last_search_active", None)
             ctx.pop("pending_confirmation_id", None)
             ctx.pop("high_value_pending", None)
+            ctx.pop("last_budget", None)
+            ctx.pop("offered_dish_id", None)
             conv.context = ctx
 
     db.commit()

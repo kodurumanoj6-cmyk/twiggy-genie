@@ -375,7 +375,7 @@ def search_dishes_across_city(
         dq = dq.filter(Dish.name.ilike(f"%{query.strip()}%"))
 
     matches: list[dict[str, Any]] = []
-    for d in dq.order_by(Dish.rating.desc(), Dish.price.asc()).all():
+    for d in dq.order_by(Dish.rating.desc(), Dish.prep_minutes.asc()).all():
         ok, _ = validate_dish_for_user(d, user_diet, user_allergens)
         if not ok:
             continue
@@ -383,10 +383,17 @@ def search_dishes_across_city(
         serialized = _serialize_dish(d, rest, user_lat, user_lng)
         if max_eta_minutes is not None and serialized["eta_minutes"] > int(max_eta_minutes):
             continue
+        serialized["restaurant_rating"] = float(rest.rating)
         matches.append(serialized)
-        if len(matches) >= limit:
-            break
-    return matches
+
+    # Rank by customer reviews/stars (weighted dish rating + restaurant rating), then faster ETA
+    matches.sort(
+        key=lambda d: (
+            -(d["rating"] * 0.6 + d.get("restaurant_rating", d["rating"]) * 0.4),
+            d["eta_minutes"],
+        )
+    )
+    return matches[:limit]
 
 
 # ---------------------------------------------------------------------------

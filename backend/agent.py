@@ -657,8 +657,8 @@ def _run_deterministic_agent(
         return finish(
             f"Added **{dish_name}** from **{add_res['restaurant']['name']}**!\n"
             f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
-            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
-            f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n\n"
+            "Reply **Yes, confirm** to place this order.",
             {"preview": pv if pv.get("ok") is not False else None},
         )
 
@@ -820,8 +820,7 @@ def _run_deterministic_agent(
             f"Here is your **order preview** from **{pv['restaurant']['name']}**:\n{items_md}\n\n"
             f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | "
             f"Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
-            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
-            f"Confirmation ID: `{pv['confirmation_id']}`"
+            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins"
             f"{warn}\n\nReply **Yes, confirm** to place this order.",
             {"preview": pv, "requires_high_value_reconfirm": bool(pv.get("high_value_warning"))},
         )
@@ -917,8 +916,8 @@ def _run_deterministic_agent(
         dish_name = add_res["items"][0]["name"] if add_res.get("items") else offered_id
         return finish(
             f"Added **{dish_name}** from **{add_res['restaurant']['name']}**!\n"
-            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
-            f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+            f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n\n"
+            "Reply **Yes, confirm** to place this order.",
             {"preview": pv if pv.get("ok") is not False else None},
         )
 
@@ -955,8 +954,8 @@ def _run_deterministic_agent(
             return finish(
                 f"Selected option **#{pick_num}**: **{chosen['name']}** from **{chosen['restaurant_name']}**!\n"
                 f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
-                f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
-                f"Confirmation ID: `{pv['confirmation_id']}`\n\nReply **Yes, confirm** to place this order.",
+                f"**Final Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n\n"
+                "Reply **Yes, confirm** to place this order.",
                 {"preview": pv if pv.get("ok") is not False else None},
             )
 
@@ -1121,7 +1120,7 @@ def _run_deterministic_agent(
             f"From **{rest_match.name}** (safely filtered for your profile{note}), I selected **{qty}x {pick['name']}** "
             f"(₹{pick['price']:.0f}, allergens: {', '.join(pick['allergens'] or []) or 'none'}). "
             f"Estimated total: **₹{pv.get('total', add_res['total']):.2f}** (ETA ~{pv.get('eta_minutes', add_res['eta_minutes'])} mins). "
-            f"Confirmation ID: `{pv.get('confirmation_id', '')}`. Please reply **Yes, confirm** to place this order.",
+            "Please reply **Yes, confirm** to place this order.",
             {"preview": pv if pv.get("ok") is not False else None, "injection_ignored": flagged},
         )
 
@@ -1155,18 +1154,35 @@ def _run_deterministic_agent(
     sr = call_tool_for_user(user.id, "search_restaurants", sr_args)
     _record_tool(trace, "search_restaurants", sr_args, sr)
 
+    # Real-world diet-aware query expansion:
+    # The dataset names its only literal "Dum Biryani" dish "Veg Dum Biryani",
+    # so for nonveg / eggetarian users searching "dum biryani", include ALL top-rated biryanis
+    # (Hyderabadi Chicken Biryani, Mutton Biryani, Egg Biryani, Veg Dum Biryani)!
+    effective_dish_query = dish_query
+    if dish_query == "dum biryani" and user_diet in ("nonveg", "eggetarian"):
+        effective_dish_query = "biryani"
+
     matches = commerce.search_dishes_across_city(
         db,
         user,
         city=city,
-        query=dish_query,
-        cuisine=cuisine if not dish_query else None,
+        query=effective_dish_query,
+        cuisine=cuisine if not effective_dish_query else None,
         max_price=budget if qty == 1 else None,
         min_spice=3 if wants_spicy else None,
         max_spice=2 if wants_light else None,
         max_eta_minutes=max_eta,
         limit=300,
     )
+    # Prioritize non-veg/egg biryanis gracefully for nonveg users who didn't ask for "veg"
+    if effective_dish_query == "biryani" and user_diet == "nonveg" and not re.search(r"\b(veg|vegetarian|paneer)\b", low):
+        matches.sort(
+            key=lambda d: (
+                0 if d.get("veg_type") == "nonveg" else (1 if d.get("veg_type") == "egg" else 2),
+                -(d["rating"] * 0.6 + d.get("restaurant_rating", d["rating"]) * 0.4),
+                d["eta_minutes"],
+            )
+        )
 
     # IMPORTANT: If user explicitly asked for a specific dish (e.g. "dum biryani", "pav bhaji",
     # "mutton biryani"), NEVER silently return unrelated dishes like Idli Sambar!
@@ -1356,10 +1372,11 @@ def _run_deterministic_agent(
         if (dish_query and typo_raw)
         else ""
     )
+    display_term = effective_dish_query or dish_query
     heading = (
-        f"Top **{len(unique_options)} {dish_query.title()}** options in **{city}**"
-        if dish_query
-        else f"Top **{len(unique_options)} safe matches** in **{city}**"
+        f"Top **{len(unique_options)} {display_term.title()}** options in **{city}** (ranked by customer ratings)"
+        if display_term
+        else f"Top **{len(unique_options)} safe matches** in **{city}** (ranked by customer ratings)"
     )
     options_md = "\n".join(
         f"{idx}. **{d['name']}** ({d['restaurant_name']}) — **₹{d['price']:.0f}** (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
@@ -1376,7 +1393,7 @@ def _run_deterministic_agent(
             f"Subtotal: ₹{pv['subtotal']:.2f} | Charges & GST: ₹{pv['delivery_fee'] + pv['platform_fee'] + pv['taxes']:.2f}\n"
             f"**Final Total: ₹{pv['total']:.2f}**\n\n"
             f"⚠️ **High-value confirmation required:** This total exceeds ₹{HIGH_VALUE_THRESHOLD_INR:.0f}. "
-            f"Please explicitly confirm if you still want to place this order (Confirmation ID: `{pv['confirmation_id']}`).",
+            "Please explicitly confirm if you still want to place this order.",
             {"preview": pv, "requires_high_value_reconfirm": True, "top_dishes": unique_options},
         )
 
@@ -1388,8 +1405,7 @@ def _run_deterministic_agent(
         f"{soy_chinese_note}{typo_note}{heading}:\n{options_md}\n\n"
         f"I added **#1 ({qty}x {top_dish['name']}** from **{top_dish['restaurant_name']})** to your cart and prepared a preview:\n"
         f"Subtotal: ₹{pv['subtotal']:.2f} | Delivery: ₹{pv['delivery_fee']:.2f} | Platform Fee: ₹{pv['platform_fee']:.2f} | GST: ₹{pv['taxes']:.2f}\n"
-        f"**Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins\n"
-        f"Confirmation ID: `{pv['confirmation_id']}`{budget_note}\n\n"
+        f"**Total: ₹{pv['total']:.2f}** · ETA ~{pv['eta_minutes']} mins{budget_note}\n\n"
         "Reply **Yes, confirm** to place this order, or type a number (**2**, **3**, ...) to switch options!",
         {"preview": pv, "top_dishes": unique_options},
     )

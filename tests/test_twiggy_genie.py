@@ -305,10 +305,10 @@ def test_multi_turn_agent_and_hinglish(client: TestClient):
     assert t1.json()["meta"].get("asked_clarifying_question") is True
     conv_id = t1.json()["conversation_id"]
 
-    # Turn 2: Hinglish spicy veg search under ₹600
+    # Turn 2: Hinglish spicy veg search under ₹1000 (so doubling to 2x stays inside budget)
     t2 = client.post(
         "/api/chat/sync",
-        json={"message": "under 600 spicy veg khana chahiye", "conversation_id": conv_id},
+        json={"message": "under 1000 spicy veg khana chahiye", "conversation_id": conv_id},
         headers=h,
     )
     assert t2.status_code == 200
@@ -674,3 +674,11 @@ def test_fuzzy_typos_numbered_pick_and_unknown_dish(client: TestClient):
     r4 = client.post("/api/chat/sync", json={"message": "switch city to mubai", "conversation_id": conv_id}, headers=h)
     assert r4.status_code == 200
     assert r4.json()["meta"].get("city_updated") == "Mumbai"
+
+    # 6. Non-veg user typing "dum biryani" gets top-rated non-veg biryanis (NOT only veg, NO raw confirmation_id in text!)
+    nv_tok = _eval_token(client, diet="nonveg", allergens=[], city="Hyderabad")
+    nv_res = client.post("/api/chat/sync", json={"message": "dum biryani"}, headers=_headers(nv_tok)).json()
+    assert nv_res["cart"]["items"][0]["veg_type"] == "nonveg"
+    assert "confirmation_id" not in nv_res["reply"].lower()
+    assert "cfm_" not in nv_res["reply"]
+    assert nv_res["preview"]["confirmation_id"].startswith("cfm_")  # still issued & validated in backend!
