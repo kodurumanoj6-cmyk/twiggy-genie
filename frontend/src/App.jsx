@@ -116,7 +116,10 @@ export default function App() {
   // Voice input/output (Bonus)
   const [voiceOut, setVoiceOut] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voiceLang, setVoiceLang] = useState('en-IN');
+  const [voiceStatus, setVoiceStatus] = useState('');
   const recognitionRef = useRef(null);
+  const voiceTranscriptRef = useRef('');
   const chatEndRef = useRef(null);
 
   useEffect(() => {
@@ -212,16 +215,17 @@ export default function App() {
   const speak = (text) => {
     if (!voiceOut || !('speechSynthesis' in window)) return;
     window.speechSynthesis.cancel();
-    const clean = text.replace(/[*`]/g, '');
+    const clean = text.replace(/[*`_#]/g, '').replace(/[^\x00-\x7F₹]/g, ' ').replace(/\s+/g, ' ').trim();
     const utter = new SpeechSynthesisUtterance(clean.slice(0, 350));
-    utter.lang = 'en-IN';
+    utter.lang = voiceLang;
     window.speechSynthesis.speak(utter);
   };
 
-  const toggleVoiceInput = () => {
+  const toggleVoiceInput = async () => {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
-      setActionError('Voice input is not supported in this browser. Try Chrome or Edge.');
+      setVoiceStatus('');
+      setActionError('Voice input requires Chrome or Edge (Web Speech API not supported in this browser).');
       return;
     }
     if (listening) {
@@ -229,18 +233,92 @@ export default function App() {
       setListening(false);
       return;
     }
+
+    setActionError('');
+    setVoiceStatus('Requesting microphone access...');
+
+    // Explicitly request mic permission first so silent permission blocks surface immediately
+    if (navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+      } catch (permErr) {
+        setVoiceStatus('');
+        if (permErr?.name === 'NotAllowedError' || permErr?.name === 'PermissionDeniedError') {
+          setActionError('Microphone permission blocked. Click the lock/tune icon in your browser address bar, allow Microphone, and try again.');
+        } else if (permErr?.name === 'NotFoundError') {
+          setActionError('No microphone detected on this device. Check your audio input settings.');
+        } else {
+          setActionError(`Microphone error: ${permErr?.message || 'Unable to access microphone.'}`);
+        }
+        return;
+      }
+    }
+
     const rec = new SpeechRec();
-    rec.lang = 'en-IN';
-    rec.interimResults = false;
-    rec.onresult = (e) => {
-      const transcript = e.results?.[0]?.[0]?.transcript;
-      if (transcript) setInput(transcript);
+    rec.lang = voiceLang;
+    rec.interimResults = true; // show live words as the user speaks
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    voiceTranscriptRef.current = '';
+
+    rec.onstart = () => {
+      setListening(true);
+      setVoiceStatus(`Listening (${voiceLang})... speak now`);
     };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
+
+    rec.onresult = (e) => {
+      let interim = '';
+      let finalTxt = '';
+      for (let i = 0; i < e.results.length; i++) {
+        const chunk = e.results[i][0]?.transcript || '';
+        if (e.results[i].isFinal) finalTxt += chunk + ' ';
+        else interim += chunk;
+      }
+      const combined = (finalTxt + interim).trim();
+      if (combined) {
+        voiceTranscriptRef.current = combined;
+        setInput(combined);
+        setVoiceStatus(`Heard: "${combined}"`);
+      }
+    };
+
+    rec.onerror = (e) => {
+      setListening(false);
+      const code = e?.error || 'unknown';
+      const msgs = {
+        'no-speech': 'No speech detected. Please speak louder or closer to the mic and try again.',
+        'not-allowed': 'Microphone permission denied. Allow mic access in your browser settings.',
+        'audio-capture': 'No microphone found. Check that your mic is plugged in and selected.',
+        'network': 'Speech recognition network error. Chrome requires internet access for voice recognition.',
+        'aborted': '',
+      };
+      setVoiceStatus('');
+      if (msgs[code] !== undefined) {
+        if (msgs[code]) setActionError(msgs[code]);
+      } else {
+        setActionError(`Voice recognition error (${code}). Try again or switch language.`);
+      }
+    };
+
+    rec.onend = () => {
+      setListening(false);
+      const heard = voiceTranscriptRef.current.trim();
+      if (heard) {
+        setVoiceStatus(`Ready to send: "${heard}" — press Send or tap mic to re-record.`);
+      } else {
+        setVoiceStatus('');
+      }
+    };
+
     recognitionRef.current = rec;
-    setListening(true);
-    rec.start();
+    try {
+      rec.start();
+    } catch (startErr) {
+      setListening(false);
+      setVoiceStatus('');
+      setActionError(`Could not start voice input: ${startErr?.message || 'Try again.'}`);
+    }
   };
 
   const sendMessage = async (textOverride = null) => {
@@ -541,9 +619,25 @@ export default function App() {
 
           {/* Composer */}
           <div className="p-4 bg-white border-t border-stone-200 shrink-0">
+            {(listening || voiceStatus) && (
+              <div className="max-w-3xl mx-auto mb-2 px-3 py-1.5 rounded-lg bg-orange-50 border border-orange-200 text-orange-800 text-xs flex items-center justify-between gap-2">
+                <span className="truncate">{voiceStatus || 'Listening...'}</span>
+                <select
+                  value={voiceLang}
+                  onChange={(e) => setVoiceLang(e.target.value)}
+                  className="bg-white border border-orange-200 rounded px-1.5 py-0.5 text-[11px] shrink-0"
+                  title="Speech recognition language"
+                >
+                  <option value="en-IN">English (IN)</option>
+                  <option value="en-US">English (US)</option>
+                  <option value="hi-IN">Hindi / Hinglish</option>
+                </select>
+              </div>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                setVoiceStatus('');
                 sendMessage();
               }}
               className="max-w-3xl mx-auto flex items-center gap-2"
@@ -551,7 +645,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={toggleVoiceInput}
-                title="Speak your order"
+                title={listening ? 'Stop listening' : 'Speak your order'}
                 className={`p-2.5 rounded-xl border transition ${
                   listening
                     ? 'bg-red-500 border-red-500 text-white animate-pulse'

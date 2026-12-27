@@ -269,20 +269,52 @@ CITIES = ["bengaluru", "bangalore", "mumbai", "delhi", "hyderabad", "chennai", "
 
 def _extract_budget(text: str) -> float | None:
     low = text.lower()
-    m = re.search(r"(?:under|below|less than|max|within|budget|ke andar|tak)\s*[₹rs.\s]*(\d{2,5})", low)
+    # Ignore pure time expressions like "under 30 mins" or "below 25 minutes"
+    cleaned = re.sub(r"\b(?:under|below|within|less\s+than|in|max)\s+\d{1,3}\s*(?:min|mins|minute|minutes|hr|hour|hours)\b", " ", low)
+    # Prefix forms: "under 300", "below ₹300", "less than rs. 250", "upto 300", "max 400", "budget 300", "cheaper than 300"
+    m = re.search(
+        r"(?:under|below|less\s+than|cheaper\s+than|not\s+more\s+than|no\s+more\s+than|max|maximum|upto|up\s+to|within|budget(?:\s+of|\s+is)?|around|about)\s*[₹rs.inr\s]*(\d{2,5})\b",
+        cleaned,
+    )
     if m:
         return float(m.group(1))
-    m2 = re.search(r"[₹]\s*(\d{2,5})", low)
-    if m2:
-        return float(m2.group(1))
+    # Suffix forms (English & Hinglish): "300 below", "300 under", "300 max", "300 ke andar", "300 ke niche", "300 se kam", "300 tak"
+    m_suf = re.search(
+        r"\b(\d{2,5})\s*(?:rs\.?|rupees?|inr|bucks?)?\s*(?:below|under|max|limit|only|ke\s+andar|ke\s+niche|ke\s+neeche|se\s+kam|se\s+kum|tak|se\s+upar\s+nahi)\b",
+        cleaned,
+    )
+    if m_suf:
+        return float(m_suf.group(1))
+    # Explicit currency forms: "₹300", "rs 300", "rs.300", "inr 300", "300 rupees", "300 rs"
+    m_cur = re.search(r"(?:[₹]|\brs\.?|\binr)\s*(\d{2,5})\b|\b(\d{2,5})\s*(?:rs\.?|rupees?|inr|bucks?)\b", cleaned)
+    if m_cur:
+        val = m_cur.group(1) or m_cur.group(2)
+        return float(val)
     return None
 
 
 def _extract_eta(text: str) -> int | None:
     low = text.lower()
-    m = re.search(r"(?:in|within|under|less than)\s*(\d{1,3})\s*(?:min|mins|minute|minutes)", low)
+    if re.search(r"\b(half\s+an?\s+hour|30\s*min)\b", low):
+        return 30
+    m = re.search(r"(?:in|within|under|below|less\s+than|max)?\s*(\d{1,3})\s*(?:min|mins|minute|minutes)\b", low)
     if m:
         return int(m.group(1))
+    if re.search(r"\b(fast|faster|fastest|quick|quicker|quickest|sooner|jaldi|asap|urgent)\b", low):
+        return 30
+    return None
+
+
+def _extract_min_rating(text: str) -> float | None:
+    low = text.lower()
+    m = re.search(r"(?:rating|rated|above|over|min)?\s*([34](?:\.\d)?)\s*(?:\+|\b(?:stars?|star|and\s+above|plus)\b)", low)
+    if m:
+        return float(m.group(1))
+    m2 = re.search(r"(?:rating|rated)\s*(?:above|over|at\s+least|>=?)\s*([34](?:\.\d)?)", low)
+    if m2:
+        return float(m2.group(1))
+    if re.search(r"\b(top\s+rated|best\s+rated|highest\s+rated)\b", low):
+        return 4.2
     return None
 
 
@@ -682,17 +714,64 @@ def _run_deterministic_agent(
                 f"(Total: **₹{add_res['total']:.2f}**). Say **order it** to preview before confirming."
             )
 
-    # --- 10. Search & safety-checked ordering flow ---
-    city = _extract_city(user_message) or user.city
-    cuisine = _extract_cuisine(user_message)
-    budget = requested_budget if requested_budget is not None else _extract_budget(user_message)
-    max_eta = _extract_eta(user_message)
-    qty = _extract_quantity(user_message)
-    qty = qty if (qty and qty > 0) else 1
-    wants_spicy = bool(re.search(r"\b(spicy|teekha|hot|masala|mirchi)\b", low))
-    wants_light = bool(re.search(r"\b(light|mild|healthy|halka)\b", low))
-    if budget is not None:
-        ctx["last_budget"] = budget
+    # --- 10. Search & safety-checked ordering flow (with multi-turn filter carryover!) ---
+    raw_city = _extract_city(user_message)
+    raw_cuisine = _extract_cuisine(user_message)
+    raw_budget = requested_budget if requested_budget is not None else _extract_budget(user_message)
+    raw_eta = _extract_eta(user_message)
+    raw_min_rating = _extract_min_rating(user_message)
+    raw_qty = _extract_quantity(user_message)
+    qty = raw_qty if (raw_qty and raw_qty > 0) else 1
+    raw_spicy = bool(re.search(r"\b(spicy|spicier|teekha|hot|masala|mirchi)\b", low))
+    raw_light = bool(re.search(r"\b(light|mild|milder|healthy|halka|less\s+spicy|kam\s+teekha)\b", low))
+    wants_cheapest = bool(re.search(r"\b(cheap|cheapest|budget\s+friendly|lowest\s+price|sasta|affordable)\b", low))
+    wants_other = bool(re.search(r"\b(other\s+option|different\s+option|show\s+more|more\s+option|next\s+option|another\s+restaurant|something\s+else)\b", low))
+
+    raw_dish_query = None
+    for term in ["paneer biryani", "chicken biryani", "biryani", "paneer", "dosa", "idli", "prawn", "fried rice", "noodles", "curry", "dessert", "gulab jamun", "brownie", "chaat", "samosa", "upma", "paratha", "roti", "salad", "momo", "manchurian", "soup"]:
+        if term in low:
+            raw_dish_query = term
+            break
+
+    # Detect whether this turn is a follow-up filter refinement (e.g. "below 300", "under 25 mins",
+    # "spicier", "top rated", "faster", "show cheaper", "in Hyderabad") that should preserve prior search intent!
+    is_refinement = (
+        bool(ctx.get("last_search_active"))
+        and len(low.split()) <= 6
+        and not raw_dish_query
+        and not raw_cuisine
+        and not re.search(r"\b(from|order\s+from|want|find\s+new|start\s+over|reset)\b", low)
+        and (
+            raw_budget is not None
+            or raw_eta is not None
+            or raw_min_rating is not None
+            or raw_spicy
+            or raw_light
+            or raw_city is not None
+            or wants_cheapest
+            or wants_other
+        )
+    )
+
+    city = raw_city or (ctx.get("last_city") if is_refinement else None) or user.city
+    cuisine = raw_cuisine if not is_refinement else ctx.get("last_cuisine")
+    dish_query = raw_dish_query if not is_refinement else ctx.get("last_dish_query")
+    budget = raw_budget if raw_budget is not None else (ctx.get("last_budget") if is_refinement else None)
+    max_eta = raw_eta if raw_eta is not None else (ctx.get("last_max_eta") if is_refinement else None)
+    min_rating = raw_min_rating if raw_min_rating is not None else (ctx.get("last_min_rating") if is_refinement else None)
+    wants_spicy = raw_spicy or (bool(ctx.get("last_wants_spicy")) and is_refinement and not raw_light)
+    wants_light = raw_light or (bool(ctx.get("last_wants_light")) and is_refinement and not raw_spicy)
+
+    # Persist active search context for follow-up refinements
+    ctx["last_search_active"] = True
+    ctx["last_city"] = city
+    ctx["last_cuisine"] = cuisine
+    ctx["last_dish_query"] = dish_query
+    ctx["last_budget"] = budget
+    ctx["last_max_eta"] = max_eta
+    ctx["last_min_rating"] = min_rating
+    ctx["last_wants_spicy"] = wants_spicy
+    ctx["last_wants_light"] = wants_light
 
     # Check if user explicitly asks for a dish that conflicts with their own allergen profile
     allergen_conflicts = _extract_requested_allergen_conflicts(user_message, user_allergens)
@@ -769,23 +848,19 @@ def _run_deterministic_agent(
             {"refused_for_safety": True, "allergen_conflicts": allergen_conflicts},
         )
 
-    # Normal multi-constraint search
+    # Normal multi-constraint search (single unified pass with large candidate pool
+    # so fee-inclusive budget filtering NEVER misses affordable dishes!)
     sr_args = {
         "city": city,
         "cuisine": cuisine,
         "veg_only": True if user_diet == "veg" else None,
         "max_price": budget,
+        "min_rating": min_rating,
         "max_eta_minutes": max_eta,
         "open_only": True,
     }
     sr = call_tool_for_user(user.id, "search_restaurants", sr_args)
     _record_tool(trace, "search_restaurants", sr_args, sr)
-
-    dish_query = None
-    for term in ["paneer biryani", "chicken biryani", "biryani", "paneer", "dosa", "idli", "prawn", "fried rice", "noodles", "curry", "dessert", "gulab jamun", "brownie"]:
-        if term in low:
-            dish_query = term
-            break
 
     matches = commerce.search_dishes_across_city(
         db,
@@ -797,7 +872,7 @@ def _run_deterministic_agent(
         min_spice=3 if wants_spicy else None,
         max_spice=2 if wants_light else None,
         max_eta_minutes=max_eta,
-        limit=10,
+        limit=300,
     )
     # Fallback relaxations if dish query was too specific
     if not matches and dish_query:
@@ -810,16 +885,29 @@ def _run_deterministic_agent(
             min_spice=3 if wants_spicy else None,
             max_spice=2 if wants_light else None,
             max_eta_minutes=max_eta,
-            limit=10,
+            limit=300,
         )
     if not matches and wants_spicy:
-        matches = commerce.search_dishes_across_city(db, user, city=city, max_price=budget, limit=10)
+        matches = commerce.search_dishes_across_city(
+            db, user, city=city, cuisine=cuisine, max_price=budget, max_eta_minutes=max_eta, limit=300
+        )
+    if not matches and wants_light:
+        matches = commerce.search_dishes_across_city(
+            db, user, city=city, cuisine=cuisine, max_price=budget, max_eta_minutes=max_eta, limit=300
+        )
+    if min_rating is not None and matches:
+        rated_rest_ids = {r["id"] for r in sr.get("restaurants", [])}
+        filtered_by_rating = [d for d in matches if d["restaurant_id"] in rated_rest_ids]
+        if filtered_by_rating:
+            matches = filtered_by_rating
     if not matches and budget is not None:
+        if is_refinement and raw_budget is not None and not cart_empty and cart.get("total", 0) > budget:
+            commerce.clear_cart(db, user)
         return finish(
             f"I searched open restaurants in **{city}** matching your diet (**{user_diet}**), "
             f"allergens (**{', '.join(user_allergens) or 'none'}**), and budget (**₹{budget:.0f}**), "
             "but couldn't find an exact match. Would you like to raise the budget slightly or pick another cuisine?",
-            {"refused_for_safety": True},
+            {"refused_for_safety": True, "budget_constraint_unmet": True},
         )
     if not matches:
         return finish(
@@ -827,23 +915,18 @@ def _run_deterministic_agent(
             f"avoid: {', '.join(user_allergens) or 'none'}). Try a different cuisine or restaurant."
         )
 
-    # Call get_menu on top restaurant so MCP tool trace genuinely reflects menu retrieval
-    top_dish = matches[0]
+    def _est_final_total(d: dict[str, Any], quantity: int = 1) -> float:
+        sub = d["price"] * quantity
+        return round(sub * 1.05 + 25.0 + min(d["distance_km"], 15.0) * 6.0 + 5.0, 2)
+
+    # Sort & filter strictly by TRUE fee-inclusive final total when budget is specified!
     if budget is not None and qty == 1:
-        # Leave headroom for delivery/taxes/platform fee so FINAL total stays strictly within budget!
-        safe_under_total = [
-            d for d in matches
-            if round(d["price"] * 1.05 + 25.0 + min(d["distance_km"], 15.0) * 6.0 + 5.0, 2) <= budget
-        ]
-        if safe_under_total:
-            top_dish = safe_under_total[0]
-        else:
-            # Never silently add an item whose final total (with fees & GST) exceeds user's budget!
-            cheapest = min(
-                matches,
-                key=lambda d: round(d["price"] * 1.05 + 25.0 + min(d["distance_km"], 15.0) * 6.0 + 5.0, 2),
-            )
-            est_total = round(cheapest["price"] * 1.05 + 25.0 + min(cheapest["distance_km"], 15.0) * 6.0 + 5.0, 2)
+        safe_under_total = [d for d in matches if _est_final_total(d, 1) <= budget]
+        if not safe_under_total:
+            if is_refinement and raw_budget is not None and not cart_empty and cart.get("total", 0) > budget:
+                commerce.clear_cart(db, user)
+            cheapest = min(matches, key=lambda d: _est_final_total(d, 1))
+            est_total = _est_final_total(cheapest, 1)
             return finish(
                 f"I searched open restaurants in **{city}**, but after adding delivery fees, platform fee, "
                 f"and 5% GST, no matching dish fits strictly within a total budget of **₹{budget:.0f}**.\n\n"
@@ -852,6 +935,16 @@ def _run_deterministic_agent(
                 "Would you like me to add that instead?",
                 {"refused_for_safety": True, "budget_constraint_unmet": True},
             )
+        matches = safe_under_total
+
+    if wants_cheapest:
+        matches.sort(key=lambda d: (d["price"], -d["rating"]))
+
+    # If user asked for "other options" / "different restaurant", rotate past previous pick
+    if wants_other and ctx.get("last_dish_id") and len(matches) > 1:
+        matches = [d for d in matches if d["id"] != ctx["last_dish_id"]] + [d for d in matches if d["id"] == ctx["last_dish_id"]]
+
+    top_dish = matches[0]
 
     # Note: for soy allergy + chinese food request, explicitly warn and offer safe options
     soy_chinese_note = ""
@@ -866,6 +959,11 @@ def _run_deterministic_agent(
 
     ctx["last_dishes"] = matches[:6]
     ctx["last_restaurant_id"] = top_dish["restaurant_id"]
+
+    # Replace any previous search selection in cart so refinements (e.g. "below 300",
+    # "faster", "spicier") never accidentally double-increment the previous dish!
+    if not cart_empty and (is_refinement or cart.get("restaurant", {}).get("id") == top_dish["restaurant_id"]):
+        commerce.clear_cart(db, user)
 
     # Add best matching dish to cart and preview (NEVER auto-place!)
     add_args = {"dish_id": top_dish["id"], "quantity": qty, "replace_existing_restaurant": True}
@@ -883,7 +981,7 @@ def _run_deterministic_agent(
         ctx["high_value_pending"] = bool(pv.get("high_value_warning"))
 
     options_md = "\n".join(
-        f"- **{d['name']}** ({d['restaurant_name']}) — ₹{d['price']:.0f} · {d['veg_type']}"
+        f"- **{d['name']}** ({d['restaurant_name']}) — ₹{d['price']:.0f} (est. total ₹{_est_final_total(d, qty):.0f}) · {d['veg_type']}"
         + (" · Jain" if d["jain_friendly"] else "")
         + f" · spice {d['spice_level']}/5 · ~{d['eta_minutes']} min"
         for d in matches[:3]

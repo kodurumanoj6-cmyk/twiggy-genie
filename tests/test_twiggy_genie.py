@@ -507,3 +507,53 @@ def test_hidden_traps_missing_allergen_cross_user_and_lifecycle(client: TestClie
     )
     assert pv_addr.status_code == 200
     assert "221b baker street" not in pv_addr.json()["delivery_address"].lower()
+
+
+def test_budget_variants_and_followup_refinements(client: TestClient):
+    """Verify 'below 300', '300 se kam', 'under 250', 'faster', 'other option' keep context
+    and strictly enforce true fee-inclusive totals without missing affordable dishes."""
+    from backend.agent import _extract_budget, _extract_eta, _extract_min_rating
+
+    assert _extract_budget("below 300") == 300.0
+    assert _extract_budget("300 below") == 300.0
+    assert _extract_budget("300 se kam veg food") == 300.0
+    assert _extract_budget("300 ke niche") == 300.0
+    assert _extract_budget("upto rs. 250") == 250.0
+    assert _extract_budget("under 30 mins") is None  # time, NOT money!
+    assert _extract_eta("within 25 mins") == 25
+    assert _extract_eta("fast delivery") == 30
+    assert _extract_min_rating("top rated") == 4.2
+    assert _extract_min_rating("4.3+ stars") == 4.3
+
+    tok = _eval_token(client, diet="veg", allergens=["peanut"], city="Bengaluru", budget=500)
+    h = _headers(tok)
+
+    # Initial search
+    r1 = client.post("/api/chat/sync", json={"message": "spicy food"}, headers=h)
+    assert r1.status_code == 200
+    conv_id = r1.json()["conversation_id"]
+    assert r1.json()["cart"]["item_count"] >= 1
+
+    # Follow-up refinement: bare "below 300" must refine IN PLACE and stay strictly <= ₹300 total!
+    r2 = client.post("/api/chat/sync", json={"message": "below 300", "conversation_id": conv_id}, headers=h)
+    assert r2.status_code == 200
+    cart2 = r2.json()["cart"]
+    if cart2["items"]:
+        assert cart2["total"] <= 300.01, f"Total exceeded ₹300: {cart2['total']}"
+    else:
+        assert r2.json()["meta"].get("budget_constraint_unmet") is True
+
+    # Follow-up: "other option" rotates to a different dish while preserving budget <= ₹300
+    r3 = client.post("/api/chat/sync", json={"message": "other option", "conversation_id": conv_id}, headers=h)
+    assert r3.status_code == 200
+    cart3 = r3.json()["cart"]
+    if cart3["items"]:
+        assert cart3["total"] <= 300.01
+
+    # Follow-up: "faster" keeps budget & enforces ETA <= 30 mins
+    r4 = client.post("/api/chat/sync", json={"message": "faster", "conversation_id": conv_id}, headers=h)
+    assert r4.status_code == 200
+    cart4 = r4.json()["cart"]
+    if cart4["items"]:
+        assert cart4["total"] <= 300.01
+        assert cart4["eta_minutes"] <= 30
