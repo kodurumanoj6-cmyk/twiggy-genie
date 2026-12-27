@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, ShieldCheck } from 'lucide-react';
+import { X, ShieldCheck, RotateCcw } from 'lucide-react';
 import { ALLERGEN_OPTIONS, CITIES, DIET_OPTIONS, apiFetch } from '../api';
 
 export default function ProfileModal({ user, onClose, onSaved }) {
@@ -16,6 +16,16 @@ export default function ProfileModal({ user, onClose, onSaved }) {
     setAllergens((prev) => (prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]));
   };
 
+  const resetDefaults = () => {
+    setName(user.email === 'demo@twiggygenie.app' ? 'Aarav Demo' : (user.name || 'Guest'));
+    setCity('Bengaluru');
+    setAddress('Bengaluru City Center');
+    setDiet('veg');
+    setAllergens([]);
+    setBudget(500);
+    setError('');
+  };
+
   const handleSave = async (e) => {
     e.preventDefault();
     setSaving(true);
@@ -24,7 +34,7 @@ export default function ProfileModal({ user, onClose, onSaved }) {
       const updated = await apiFetch('/api/profile', {
         method: 'PUT',
         body: JSON.stringify({
-          name,
+          name: name.trim() || user.name,
           city,
           address,
           diet,
@@ -103,7 +113,17 @@ export default function ProfileModal({ user, onClose, onSaved }) {
             </div>
           </div>
 
-          <div className="flex gap-2 pt-2">
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              onClick={resetDefaults}
+              className="inline-flex items-center gap-1 text-xs font-medium text-stone-500 hover:text-orange-600"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset to defaults
+            </button>
+          </div>
+
+          <div className="flex gap-2 pt-1">
             <button type="button" onClick={onClose} className="flex-1 py-2 rounded-xl border border-stone-300 font-medium text-stone-700 hover:bg-stone-50">
               Cancel
             </button>

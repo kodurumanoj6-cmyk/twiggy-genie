@@ -4,6 +4,21 @@ import { PackageCheck, Clock, XCircle, FastForward, CheckCircle2 } from 'lucide-
 const STAGES = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED'];
 const STAGE_LABELS = ['Placed', 'Accepted', 'Preparing', 'On way', 'Delivered'];
 
+function formatTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function formatArrivalTime(createdAtIso, etaMinutes) {
+  if (!createdAtIso || !etaMinutes) return '';
+  const d = new Date(createdAtIso);
+  if (Number.isNaN(d.getTime())) return '';
+  d.setMinutes(d.getMinutes() + Number(etaMinutes));
+  return d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
 export default function OrderTracker({ orders, onCancel, onAdvance }) {
   if (!orders || orders.length === 0) {
     return (
@@ -21,13 +36,20 @@ export default function OrderTracker({ orders, onCancel, onAdvance }) {
         const isDelivered = order.status === 'DELIVERED';
         const canCancel = ['PLACED', 'ACCEPTED'].includes(order.status);
         const idx = STAGES.indexOf(order.status);
+        const arrivalTime = formatArrivalTime(order.created_at, order.eta_minutes);
+        const placedTime = formatTime(order.created_at);
+        const lastEvent = (order.status_history || []).slice(-1)[0];
+        const doneTime = formatTime(lastEvent?.at || order.updated_at);
 
         return (
           <div key={order.order_id} className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
             <div className="flex items-start justify-between gap-2 mb-2">
               <div>
                 <div className="font-semibold text-sm text-stone-900">{order.restaurant_name}</div>
-                <div className="text-xs text-stone-500 font-mono">{order.order_id}</div>
+                <div className="text-[11px] text-stone-500">
+                  <span className="font-mono">{order.order_id}</span>
+                  {placedTime ? ` · Ordered ${placedTime}` : ''}
+                </div>
               </div>
               <span
                 className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -75,21 +97,24 @@ export default function OrderTracker({ orders, onCancel, onAdvance }) {
               </div>
             )}
 
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex items-center justify-between gap-2 text-xs">
               {isDelivered ? (
                 <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Delivered
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  Delivered{doneTime ? ` at ${doneTime}` : ''} · ~{order.eta_minutes}m
                 </span>
               ) : isCancelled ? (
                 <span className="inline-flex items-center gap-1 text-red-600 font-medium">
-                  <XCircle className="w-3.5 h-3.5" /> Cancelled
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  Cancelled{doneTime ? ` at ${doneTime}` : ''}
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 text-stone-500">
-                  <Clock className="w-3.5 h-3.5" /> ETA ~{order.eta_minutes}m
+                <span className="inline-flex items-center gap-1 text-stone-700 font-medium">
+                  <Clock className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                  {order.eta_minutes} min{arrivalTime ? ` · by ${arrivalTime}` : ''}
                 </span>
               )}
-              <div className="flex gap-1.5">
+              <div className="flex gap-1.5 shrink-0">
                 {!isCancelled && !isDelivered && (
                   <button
                     onClick={() => onAdvance(order.order_id)}

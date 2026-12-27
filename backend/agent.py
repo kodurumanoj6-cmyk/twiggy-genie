@@ -685,10 +685,13 @@ def _run_deterministic_agent(
         ctx.pop("pending_confirmation_id", None)
         ctx.pop("high_value_pending", None)
         ctx["last_order_id"] = res["order_id"]
+        from datetime import datetime, timedelta, timezone
+        arrival_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30) + timedelta(minutes=int(res["eta_minutes"]))
+        arrival_str = arrival_ist.strftime("%I:%M %p").lstrip("0")
         return finish(
             f"Order placed successfully! Your order ID is **{res['order_id']}** from **{res['restaurant_name']}** "
-            f"for **₹{res['total']:.2f}** (ETA ~{res['eta_minutes']} mins). Status: **{res['status']}**. "
-            f"I'll push live delivery updates right here.",
+            f"for **₹{res['total']:.2f}** · Estimated delivery in **~{res['eta_minutes']} mins (by {arrival_str})**. "
+            f"Status: **{res['status']}**. I'll push live delivery updates right here.",
             {"order": res},
         )
 

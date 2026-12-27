@@ -693,7 +693,12 @@ def api_list_conversations(
     )
     return {
         "conversations": [
-            {"id": c.id, "title": c.title, "updated_at": c.updated_at.isoformat() if c.updated_at else None}
+            {
+                "id": c.id,
+                "title": c.title,
+                "message_count": len(c.messages),
+                "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+            }
             for c in rows
         ]
     }
@@ -790,6 +795,15 @@ def api_remove_group_item(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     return commerce.remove_group_order_item(db, share_code=share_code, item_id=item_id)
+
+
+@app.post("/api/group-orders/{share_code}/checkout")
+def api_checkout_group_order(
+    share_code: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return commerce.checkout_group_order(db, user=user, share_code=share_code)
 
 
 @app.get("/api/voice/status")

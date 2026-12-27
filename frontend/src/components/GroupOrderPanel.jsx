@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Users, Copy, Check, Plus, Trash2, MapPin } from 'lucide-react';
+import { Users, Copy, Check, Plus, Trash2, MapPin, ShoppingCart, X } from 'lucide-react';
 import { apiFetch } from '../api';
 
-export default function GroupOrderPanel({ initialCode = '', user }) {
+export default function GroupOrderPanel({ initialCode = '', user, onMovedToCart }) {
   const [title, setTitle] = useState('Team Lunch');
   const [shareCode, setShareCode] = useState(initialCode);
   const [lookupCode, setLookupCode] = useState(initialCode);
@@ -90,6 +90,19 @@ export default function GroupOrderPanel({ initialCode = '', user }) {
     }
   };
 
+  const checkoutGroup = async () => {
+    if (!group) return;
+    setError('');
+    try {
+      const cartData = await apiFetch(`/api/group-orders/${group.share_code}/checkout`, {
+        method: 'POST',
+      });
+      if (onMovedToCart) onMovedToCart(cartData);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   const copyLink = () => {
     const url = `${window.location.origin}/?group=${shareCode}`;
     navigator.clipboard?.writeText(url);
@@ -151,13 +164,23 @@ export default function GroupOrderPanel({ initialCode = '', user }) {
                 </div>
               )}
             </div>
-            <button
-              onClick={copyLink}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-xs font-medium hover:bg-stone-50 shrink-0"
-            >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? 'Copied!' : 'Share Link'}
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={copyLink}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-xs font-medium hover:bg-stone-50"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Copied!' : 'Share'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setGroup(null); setShareCode(''); }}
+                className="p-1 rounded-lg bg-white border border-stone-300 text-stone-500 hover:text-red-600"
+                title="Close group view"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           {group.items.length > 0 ? (
@@ -184,6 +207,13 @@ export default function GroupOrderPanel({ initialCode = '', user }) {
                 <span>Group Subtotal</span>
                 <span>₹{group.subtotal.toFixed(2)}</span>
               </div>
+              <button
+                type="button"
+                onClick={checkoutGroup}
+                className="mt-2 w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                <ShoppingCart className="w-3.5 h-3.5" /> Move Group to Cart &amp; Preview
+              </button>
             </div>
           ) : (
             <p className="text-xs text-stone-500">No items added yet. Pick a dish in {user?.city} below!</p>

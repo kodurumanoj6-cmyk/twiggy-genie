@@ -1283,3 +1283,45 @@ def remove_group_order_item(db: Session, share_code: str, item_id: str) -> dict[
         grp.restaurant_id = None
     db.commit()
     return get_group_order(db, grp.share_code)
+
+
+def checkout_group_order(db: Session, user: User, share_code: str) -> dict[str, Any]:
+    """Load all items from a group order into the authenticated user's cart for preview & confirmation."""
+    grp = db.query(GroupOrder).filter(GroupOrder.share_code == share_code.strip().upper()).first()
+    if not grp:
+        raise CommerceError("GROUP_NOT_FOUND", f"Group order '{share_code}' not found.", status_code=404)
+    if not grp.items:
+        raise CommerceError("GROUP_EMPTY", "Add at least one item to the group order before checking out.", status_code=400)
+
+    rest = db.query(Restaurant).filter(Restaurant.id == grp.restaurant_id).first()
+    if not rest or not rest.is_open:
+        raise CommerceError(
+            "RESTAURANT_CLOSED",
+            f"'{rest.name if rest else 'Restaurant'}' is currently closed and cannot accept orders.",
+            status_code=409,
+        )
+
+    # Clear user's existing cart and copy aggregated group dish quantities
+    db.query(CartItem).filter(CartItem.user_id == user.id).delete()
+    db.flush()
+
+    qty_by_dish: dict[str, int] = {}
+    for it in grp.items:
+        qty_by_dish[it.dish_id] = qty_by_dish.get(it.dish_id, 0) + int(it.quantity)
+
+    for did, qty in qty_by_dish.items():
+        dish = db.query(Dish).filter(Dish.id == did).first()
+        if not dish:
+            continue
+        db.add(
+            CartItem(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                restaurant_id=dish.restaurant_id,
+                dish_id=dish.id,
+                quantity=min(qty, 50),
+                unit_price=float(dish.price),
+            )
+        )
+    db.commit()
+    return view_cart(db, user)

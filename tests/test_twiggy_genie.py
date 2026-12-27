@@ -630,6 +630,12 @@ def test_city_switch_syncs_profile_cart_and_chat(client: TestClient):
     added = client.post(f"/api/group-orders/{code}/items", json={"participant_name": "Host", "dish_id": hyd_dish, "quantity": 1}, headers=h)
     assert added.status_code == 200
     item_id = added.json()["items"][0]["id"]
+    # Checkout group order -> populates host cart cleanly
+    co = client.post(f"/api/group-orders/{code}/checkout", headers=h)
+    assert co.status_code == 200
+    assert co.json()["item_count"] == 1
+    assert co.json()["eta_minutes"] is not None
+    # Remove item cleanly
     removed = client.delete(f"/api/group-orders/{code}/items/{item_id}")
     assert removed.status_code == 200
     assert len(removed.json()["items"]) == 0

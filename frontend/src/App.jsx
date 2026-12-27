@@ -20,6 +20,9 @@ import {
   ShieldAlert,
   CheckCircle2,
   MapPin,
+  History,
+  MessageSquarePlus,
+  X,
 } from 'lucide-react';
 import { apiFetch, getStoredToken, setStoredToken, streamChat } from './api';
 import AuthScreen from './components/AuthScreen';
@@ -97,6 +100,8 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [booting, setBooting] = useState(true);
   const [showProfile, setShowProfile] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [conversations, setConversations] = useState([]);
 
   const initialGroupCode = new URLSearchParams(window.location.search).get('group') || '';
   const [rightTab, setRightTab] = useState(initialGroupCode ? 'group' : 'cart');
@@ -146,19 +151,54 @@ export default function App() {
     if (!user) return;
     const targetCity = cityOverride || user.city;
     try {
-      const [cartData, orderData, topData, voiceInfo] = await Promise.all([
+      const [cartData, orderData, topData, voiceInfo, convData] = await Promise.all([
         apiFetch('/api/cart'),
         apiFetch('/api/orders'),
         apiFetch(`/api/dishes/search?city=${encodeURIComponent(targetCity)}&unique=true&limit=5`),
         apiFetch('/api/voice/status').catch(() => ({ server_transcription_enabled: false })),
+        apiFetch('/api/conversations').catch(() => ({ conversations: [] })),
       ]);
       setCart(cartData);
       setOrders(orderData.orders || []);
       setTopDishes(topData.dishes || []);
       setServerVoiceEnabled(Boolean(voiceInfo?.server_transcription_enabled));
+      setConversations(convData.conversations || []);
     } catch {
       // ignore transient errors
     }
+  };
+
+  const loadConversation = async (convId) => {
+    try {
+      const data = await apiFetch(`/api/conversations/${convId}`);
+      setConversationId(data.id);
+      setMessages(
+        (data.messages || []).map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          tool_trace: m.tool_trace || [],
+          meta: m.meta || null,
+        }))
+      );
+      setShowHistory(false);
+    } catch {
+      // ignore if conversation no longer exists
+    }
+  };
+
+  const startNewChat = () => {
+    setConversationId(null);
+    setPreview(null);
+    setHvChecked(false);
+    setShowHistory(false);
+    const welcomeText =
+      `Hey ${user.name}! I'm **Twiggy Genie**.\n` +
+      `Your profile guardrails are active: **${user.diet.toUpperCase()}**` +
+      (user.allergens?.length ? ` · avoiding **${user.allergens.join(', ')}**` : '') +
+      ` · **${user.city}**.\n\n` +
+      `Ask me anything in English or Hinglish, e.g. *"Order something spicy under ₹300 that arrives in 30 minutes"* or *"kuch spicy veg bhej under 400"*.`;
+    setMessages([{ id: 'welcome', role: 'assistant', content: welcomeText, tool_trace: [] }]);
   };
 
   useEffect(() => {
@@ -175,10 +215,25 @@ export default function App() {
       if (prev.length === 0) {
         return [{ id: 'welcome', role: 'assistant', content: welcomeText, tool_trace: [] }];
       }
-      // Keep the welcome bubble synced with the latest Profile city/diet/allergens
+      // Keep the welcome bubble synced with the latest Profile name/city/diet/allergens
       return prev.map((m) => (m.id === 'welcome' ? { ...m, content: welcomeText } : m));
     });
-  }, [user?.id, user?.diet, user?.city, JSON.stringify(user?.allergens)]);
+  }, [user?.id, user?.name, user?.diet, user?.city, JSON.stringify(user?.allergens)]);
+
+  // Auto-restore the user's most recent saved conversation on first load so history is never lost on refresh
+  const restoredUserRef = useRef(null);
+  useEffect(() => {
+    if (!user || restoredUserRef.current === user.id) return;
+    restoredUserRef.current = user.id;
+    apiFetch('/api/conversations')
+      .then((res) => {
+        const latest = res.conversations?.[0];
+        if (latest && latest.message_count > 0) {
+          return loadConversation(latest.id);
+        }
+      })
+      .catch(() => {});
+  }, [user?.id]);
 
   // Live order status updates pushed into chat & tracker via SSE (G3)
   useEffect(() => {
@@ -605,13 +660,41 @@ export default function App() {
         </div>
         <div className="flex items-center gap-1.5">
           <button
-            onClick={() => setVoiceOut((v) => !v)}
-            title="Toggle voice output"
+            onClick={() => {
+              const next = !voiceOut;
+              setVoiceOut(next);
+              if (next && 'speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+                const cue = new SpeechSynthesisUtterance('Voice replies enabled.');
+                cue.lang = voiceLang;
+                window.speechSynthesis.speak(cue);
+              } else if (!next && 'speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+              }
+            }}
+            title={voiceOut ? 'Voice replies ON (click to mute)' : 'Voice replies OFF (click to enable)'}
             className={`p-2 rounded-xl border text-xs transition ${
               voiceOut ? 'bg-orange-50 border-orange-300 text-orange-700' : 'border-stone-200 text-stone-600 hover:bg-stone-100'
             }`}
           >
             {voiceOut ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+          <button
+            onClick={() => {
+              setShowHistory((v) => !v);
+              apiFetch('/api/conversations').then((res) => setConversations(res.conversations || [])).catch(() => {});
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-stone-200 hover:bg-stone-100 text-xs font-medium text-stone-700"
+            title="View saved chat history"
+          >
+            <History className="w-3.5 h-3.5" /> History
+          </button>
+          <button
+            onClick={startNewChat}
+            className="p-2 rounded-xl border border-stone-200 hover:bg-stone-100 text-stone-600"
+            title="Start a new chat (previous chat stays saved in History)"
+          >
+            <MessageSquarePlus className="w-4 h-4" />
           </button>
           <button
             onClick={() => setShowProfile(true)}
@@ -914,11 +997,70 @@ export default function App() {
             )}
 
             {rightTab === 'group' && (
-              <GroupOrderPanel initialCode={initialGroupCode} user={user} />
+              <GroupOrderPanel
+                initialCode={initialGroupCode}
+                user={user}
+                onMovedToCart={async (cartData) => {
+                  setCart(cartData);
+                  setPreview(null);
+                  setRightTab('cart');
+                  try {
+                    const pv = await apiFetch('/api/orders/preview', { method: 'POST', body: JSON.stringify({}) });
+                    setPreview(pv);
+                  } catch (err) {
+                    setActionError(err.message);
+                  }
+                }}
+              />
             )}
           </div>
         </aside>
       </div>
+
+      {showHistory && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-stone-200 p-5 max-h-[80vh] flex flex-col">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2 font-bold text-stone-900">
+                <History className="w-4 h-4 text-orange-500" />
+                Saved Chat History
+              </div>
+              <button onClick={() => setShowHistory(false)} className="p-1.5 rounded-lg hover:bg-stone-100">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <button
+              onClick={startNewChat}
+              className="mb-3 w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold"
+            >
+              <MessageSquarePlus className="w-4 h-4" /> Start New Chat
+            </button>
+            <div className="flex-1 overflow-y-auto space-y-2">
+              {conversations.length === 0 ? (
+                <p className="text-center text-xs text-stone-500 py-8">No saved conversations yet.</p>
+              ) : (
+                conversations.map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => loadConversation(c.id)}
+                    className={`w-full text-left p-3 rounded-xl border transition text-xs ${
+                      c.id === conversationId
+                        ? 'border-orange-400 bg-orange-50'
+                        : 'border-stone-200 hover:bg-stone-50'
+                    }`}
+                  >
+                    <div className="font-semibold text-stone-900 truncate">{c.title}</div>
+                    <div className="text-[11px] text-stone-500 mt-0.5">
+                      {c.message_count || 0} messages
+                      {c.updated_at ? ` · ${new Date(c.updated_at).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })}` : ''}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {showProfile && (
         <ProfileModal
